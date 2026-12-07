@@ -1,0 +1,736 @@
+//! Download queue: scheduling, pause/resume, persistence, crash recovery, speed sampling.
+
+use crate::category::category_for;
+use crate::error::EngineError;
+use crate::fsutil::{atomic_write, sanitize_filename};
+use crate::job::{self, JobConfig, JobShared, Phase, Segment};
+use crate::limiter::RateLimiter;
+use crate::probe::{parse_url, ProbeInfo};
+use crate::{build_client, ClientOptions};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub download_dir: PathBuf,
+    pub organize_by_category: bool,
+    pub max_concurrent: usize,
+    pub connections_per_download: usize,
+    /// Global limit in KiB/s, 0 = unlimited.
+    pub speed_limit_kbps: u64,
+    pub max_retries: u32,
+    pub compute_sha256: bool,
+    /// Resume interrupted downloads when the app starts (crash / reboot recovery).
+    pub auto_resume: bool,
+    pub user_agent: String,
+    pub proxy: Option<String>,
+    pub ipv4_only: bool,
+    pub stall_timeout_secs: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_dir: default_download_dir(),
+            organize_by_category: true,
+            max_concurrent: 3,
+            connections_per_download: 16,
+            speed_limit_kbps: 0,
+            max_retries: 10,
+            compute_sha256: false,
+            auto_resume: true,
+            user_agent: ClientOptions::default().user_agent,
+            proxy: None,
+            ipv4_only: false,
+            stall_timeout_secs: 30,
+        }
+    }
+}
+
+fn default_download_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Downloads").join("Devidm"))
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}
+
+impl Settings {
+    fn client_options(&self) -> ClientOptions {
+        ClientOptions {
+            user_agent: self.user_agent.clone(),
+            proxy: self.proxy.clone(),
+            ipv4_only: self.ipv4_only,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: u64,
+    pub url: String,
+    pub dir: PathBuf,
+    pub file_name: Option<String>,
+    /// Final path chosen on first start; part/meta files live next to it.
+    pub path: Option<PathBuf>,
+    pub status: TaskStatus,
+    pub total: Option<u64>,
+    pub downloaded: u64,
+    pub error: Option<String>,
+    pub error_code: Option<String>,
+    pub created_at: u64,
+    pub completed_at: Option<u64>,
+    pub category: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub expected_sha256: Option<String>,
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub checksum_verified: bool,
+    pub connections: Option<usize>,
+    pub speed_limit_kbps: Option<u64>,
+    #[serde(default)]
+    pub resumable: Option<bool>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AddRequest {
+    pub url: String,
+    pub dir: Option<PathBuf>,
+    pub file_name: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub expected_sha256: Option<String>,
+    pub connections: Option<usize>,
+    pub start_paused: bool,
+    /// "browser", "clipboard", "manual"…
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskView {
+    pub id: u64,
+    pub url: String,
+    pub host: String,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub dir: PathBuf,
+    pub status: TaskStatus,
+    pub phase: Phase,
+    pub total: Option<u64>,
+    pub downloaded: u64,
+    /// bytes/second, smoothed
+    pub speed: u64,
+    pub eta_secs: Option<u64>,
+    pub connections: u32,
+    pub retries: u32,
+    pub error: Option<String>,
+    pub error_code: Option<String>,
+    pub category: String,
+    pub created_at: u64,
+    pub completed_at: Option<u64>,
+    pub sha256: Option<String>,
+    pub checksum_verified: bool,
+    pub resumable: Option<bool>,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskDetail {
+    pub task: TaskView,
+    pub segments: Vec<Segment>,
+    pub probe: Option<ProbeInfo>,
+    pub notices: Vec<String>,
+    pub speed_limit_kbps: Option<u64>,
+    pub connection_limit: usize,
+    /// Most simultaneous connections the adaptive controller opened in this run.
+    pub peak_connections: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// Periodic progress for active tasks plus aggregate speed.
+    Tick { tasks: Vec<TaskView>, total_speed: u64 },
+    Changed { task: TaskView },
+    Removed { id: u64 },
+    Completed { task: TaskView },
+    Failed { task: TaskView },
+    /// Nothing queued or downloading any more (used for after-completion actions).
+    QueueIdle,
+}
+
+struct Entry {
+    rec: TaskRecord,
+    shared: Arc<JobShared>,
+    cancel: Option<CancellationToken>,
+    limiter: Arc<RateLimiter>,
+    speed: f64,
+    last_sample: Option<(Instant, u64)>,
+}
+
+struct State {
+    tasks: BTreeMap<u64, Entry>,
+    next_id: u64,
+    dirty: bool,
+    was_busy: bool,
+}
+
+struct Inner {
+    data_dir: PathBuf,
+    state: Mutex<State>,
+    settings: RwLock<Settings>,
+    client: RwLock<reqwest::Client>,
+    global: Arc<RateLimiter>,
+    events: broadcast::Sender<Event>,
+}
+
+#[derive(Clone)]
+pub struct Manager {
+    inner: Arc<Inner>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Store {
+    next_id: u64,
+    tasks: Vec<TaskRecord>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl Manager {
+    /// Load settings and history from `data_dir` and start the scheduler.
+    /// Must be called inside a Tokio runtime.
+    pub fn open(data_dir: impl Into<PathBuf>) -> crate::Result<Self> {
+        let data_dir = data_dir.into();
+        std::fs::create_dir_all(&data_dir)?;
+        let settings: Settings = std::fs::read(data_dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let store: Store = std::fs::read(data_dir.join("tasks.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Store { next_id: 1, tasks: Vec::new() });
+
+        let mut tasks = BTreeMap::new();
+        for mut rec in store.tasks {
+            if matches!(rec.status, TaskStatus::Downloading | TaskStatus::Queued) {
+                // Interrupted by a crash, shutdown or reboot.
+                rec.status = if settings.auto_resume { TaskStatus::Queued } else { TaskStatus::Paused };
+            }
+            let shared = JobShared::new();
+            shared.downloaded.store(rec.downloaded, Ordering::Relaxed);
+            if let Some(t) = rec.total {
+                shared.total.store(t, Ordering::Relaxed);
+            }
+            let limiter = Arc::new(RateLimiter::new(rec.speed_limit_kbps.unwrap_or(0) * 1024));
+            tasks.insert(rec.id, Entry { rec, shared, cancel: None, limiter, speed: 0.0, last_sample: None });
+        }
+        let next_id = store.next_id.max(tasks.keys().last().map(|k| k + 1).unwrap_or(1));
+
+        let client = build_client(&settings.client_options())?;
+        let (events, _) = broadcast::channel(256);
+        let global = Arc::new(RateLimiter::new(settings.speed_limit_kbps * 1024));
+        let m = Manager {
+            inner: Arc::new(Inner {
+                data_dir,
+                state: Mutex::new(State { tasks, next_id, dirty: false, was_busy: false }),
+                settings: RwLock::new(settings),
+                client: RwLock::new(client),
+                global,
+                events,
+            }),
+        };
+        m.spawn_ticker();
+        m.pump();
+        Ok(m)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.inner.settings.read().unwrap().clone()
+    }
+
+    pub fn set_settings(&self, mut s: Settings) -> crate::Result<()> {
+        s.max_concurrent = s.max_concurrent.clamp(1, 32);
+        s.connections_per_download = s.connections_per_download.clamp(1, 32);
+        s.stall_timeout_secs = s.stall_timeout_secs.clamp(5, 600);
+        let client = build_client(&s.client_options())?;
+        *self.inner.client.write().unwrap() = client;
+        self.inner.global.set_rate(s.speed_limit_kbps * 1024);
+        let bytes = serde_json::to_vec_pretty(&s).expect("serialize settings");
+        atomic_write(&self.inner.data_dir.join("settings.json"), &bytes)?;
+        *self.inner.settings.write().unwrap() = s;
+        self.pump();
+        Ok(())
+    }
+
+    pub fn add(&self, req: AddRequest) -> crate::Result<u64> {
+        let url = parse_url(&req.url)?;
+        let settings = self.settings();
+        let guess = req
+            .file_name
+            .clone()
+            .or_else(|| crate::probe::filename_from_url(&url))
+            .unwrap_or_default();
+        let category = category_for(&guess).to_string();
+        let dir = req.dir.clone().unwrap_or_else(|| {
+            if settings.organize_by_category {
+                settings.download_dir.join(&category)
+            } else {
+                settings.download_dir.clone()
+            }
+        });
+        let id = {
+            let mut st = self.inner.state.lock().unwrap();
+            let id = st.next_id;
+            st.next_id += 1;
+            let rec = TaskRecord {
+                id,
+                url: url.to_string(),
+                dir,
+                file_name: req.file_name.as_deref().map(sanitize_filename),
+                path: None,
+                status: if req.start_paused { TaskStatus::Paused } else { TaskStatus::Queued },
+                total: None,
+                downloaded: 0,
+                error: None,
+                error_code: None,
+                created_at: now(),
+                completed_at: None,
+                category,
+                headers: req.headers,
+                expected_sha256: req.expected_sha256.filter(|s| !s.trim().is_empty()),
+                sha256: None,
+                checksum_verified: false,
+                connections: req.connections,
+                speed_limit_kbps: None,
+                resumable: None,
+                source: req.source,
+            };
+            st.tasks.insert(
+                id,
+                Entry {
+                    rec,
+                    shared: JobShared::new(),
+                    cancel: None,
+                    limiter: Arc::new(RateLimiter::unlimited()),
+                    speed: 0.0,
+                    last_sample: None,
+                },
+            );
+            st.dirty = true;
+            let v = view(st.tasks.get(&id).unwrap());
+            let _ = self.inner.events.send(Event::Changed { task: v });
+            id
+        };
+        self.persist();
+        self.pump();
+        Ok(id)
+    }
+
+    pub fn list(&self) -> Vec<TaskView> {
+        let st = self.inner.state.lock().unwrap();
+        st.tasks.values().rev().map(view).collect()
+    }
+
+    pub fn detail(&self, id: u64) -> Option<TaskDetail> {
+        let default_conns = self.settings().connections_per_download;
+        let st = self.inner.state.lock().unwrap();
+        let e = st.tasks.get(&id)?;
+        let detail = TaskDetail {
+            task: view(e),
+            segments: e.shared.segments.lock().unwrap().clone(),
+            probe: e.shared.info.lock().unwrap().clone(),
+            notices: e.shared.notices.lock().unwrap().clone(),
+            speed_limit_kbps: e.rec.speed_limit_kbps,
+            connection_limit: e.rec.connections.unwrap_or(default_conns),
+            peak_connections: e.shared.peak_connections.load(Ordering::Relaxed),
+        };
+        Some(detail)
+    }
+
+    pub fn pause(&self, id: u64) {
+        let mut st = self.inner.state.lock().unwrap();
+        if let Some(e) = st.tasks.get_mut(&id) {
+            match e.rec.status {
+                TaskStatus::Downloading => {
+                    if let Some(c) = &e.cancel {
+                        c.cancel(); // job task sets Paused once data is flushed
+                    }
+                }
+                TaskStatus::Queued => {
+                    e.rec.status = TaskStatus::Paused;
+                    let _ = self.inner.events.send(Event::Changed { task: view(e) });
+                    st.dirty = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn resume(&self, id: u64) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(e) = st.tasks.get_mut(&id) {
+                if matches!(e.rec.status, TaskStatus::Paused | TaskStatus::Failed) {
+                    e.rec.status = TaskStatus::Queued;
+                    e.rec.error = None;
+                    e.rec.error_code = None;
+                    let _ = self.inner.events.send(Event::Changed { task: view(e) });
+                    st.dirty = true;
+                }
+            }
+        }
+        self.pump();
+    }
+
+    pub fn pause_all(&self) {
+        let ids: Vec<u64> = self.inner.state.lock().unwrap().tasks.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.pause(id));
+    }
+
+    pub fn resume_all(&self) {
+        let ids: Vec<u64> = self.inner.state.lock().unwrap().tasks.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.resume(id));
+    }
+
+    /// Replace an expired link while keeping downloaded data (validated on restart).
+    pub fn refresh_url(&self, id: u64, url: &str) -> crate::Result<()> {
+        let url = parse_url(url)?;
+        let mut st = self.inner.state.lock().unwrap();
+        if let Some(e) = st.tasks.get_mut(&id) {
+            if e.rec.status != TaskStatus::Downloading {
+                e.rec.url = url.to_string();
+                st.dirty = true;
+            }
+        }
+        drop(st);
+        self.resume(id);
+        Ok(())
+    }
+
+    pub fn set_task_limits(&self, id: u64, speed_limit_kbps: Option<u64>, connections: Option<usize>) {
+        let mut st = self.inner.state.lock().unwrap();
+        if let Some(e) = st.tasks.get_mut(&id) {
+            e.rec.speed_limit_kbps = speed_limit_kbps.filter(|v| *v > 0);
+            e.limiter.set_rate(e.rec.speed_limit_kbps.unwrap_or(0) * 1024);
+            e.rec.connections = connections.map(|c| c.clamp(1, 32));
+            st.dirty = true;
+        }
+    }
+
+    /// Remove from the list. Unfinished part files are always cleaned up; a finished file
+    /// is deleted only when `delete_file` is explicitly requested.
+    pub fn remove(&self, id: u64, delete_file: bool) {
+        let entry = self.inner.state.lock().unwrap().tasks.remove(&id);
+        if let Some(e) = entry {
+            if let Some(c) = &e.cancel {
+                c.cancel();
+            }
+            if let Some(p) = e.rec.path.clone() {
+                let completed = e.rec.status == TaskStatus::Completed;
+                tokio::spawn(async move {
+                    // Give a running job a moment to release its file handle.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if completed {
+                        if delete_file {
+                            let _ = tokio::fs::remove_file(&p).await;
+                        }
+                    } else {
+                        job::discard_partial(&p);
+                    }
+                });
+            }
+            self.inner.state.lock().unwrap().dirty = true;
+            let _ = self.inner.events.send(Event::Removed { id });
+            self.persist();
+            self.pump();
+        }
+    }
+
+    pub fn clear_completed(&self) {
+        let ids: Vec<u64> = {
+            let st = self.inner.state.lock().unwrap();
+            st.tasks.values().filter(|e| e.rec.status == TaskStatus::Completed).map(|e| e.rec.id).collect()
+        };
+        ids.into_iter().for_each(|id| self.remove(id, false));
+    }
+
+    pub fn has_active(&self) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        st.tasks.values().any(|e| matches!(e.rec.status, TaskStatus::Downloading | TaskStatus::Queued))
+    }
+
+    /// Stop everything and write state; call before exit.
+    pub async fn shutdown(&self) {
+        let tokens: Vec<CancellationToken> = {
+            let st = self.inner.state.lock().unwrap();
+            st.tasks.values().filter_map(|e| e.cancel.clone()).collect()
+        };
+        for t in &tokens {
+            t.cancel();
+        }
+        // Wait (bounded) for jobs to flush and checkpoint.
+        for _ in 0..50 {
+            let running = self.inner.state.lock().unwrap().tasks.values().any(|e| e.cancel.is_some());
+            if !running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.persist_force();
+    }
+
+    fn pump(&self) {
+        let settings = self.settings();
+        let mut to_start = Vec::new();
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            let running = st.tasks.values().filter(|e| e.cancel.is_some()).count();
+            let free = settings.max_concurrent.saturating_sub(running);
+            for e in st.tasks.values_mut().filter(|e| e.rec.status == TaskStatus::Queued && e.cancel.is_none()).take(free) {
+                let token = CancellationToken::new();
+                e.cancel = Some(token.clone());
+                e.rec.status = TaskStatus::Downloading;
+                e.rec.error = None;
+                e.last_sample = None;
+                e.speed = 0.0;
+                e.shared = JobShared::new();
+                e.shared.downloaded.store(e.rec.downloaded, Ordering::Relaxed);
+                if let Some(t) = e.rec.total {
+                    e.shared.total.store(t, Ordering::Relaxed);
+                }
+                let cfg = JobConfig {
+                    url: e.rec.url.clone(),
+                    dir: e.rec.dir.clone(),
+                    file_name: e.rec.file_name.clone(),
+                    connections: e.rec.connections.unwrap_or(settings.connections_per_download),
+                    headers: e.rec.headers.clone(),
+                    expected_sha256: e.rec.expected_sha256.clone(),
+                    compute_sha256: settings.compute_sha256,
+                    max_retries: settings.max_retries,
+                    min_segment: 1024 * 1024,
+                    stall_timeout: Duration::from_secs(settings.stall_timeout_secs),
+                };
+                to_start.push((e.rec.id, cfg, e.shared.clone(), e.rec.path.clone(), token, e.limiter.clone()));
+                let _ = self.inner.events.send(Event::Changed { task: view(e) });
+            }
+            if !to_start.is_empty() {
+                st.dirty = true;
+                st.was_busy = true;
+            }
+        }
+        for (id, cfg, shared, resume, token, limiter) in to_start {
+            let m = self.clone();
+            let client = self.inner.client.read().unwrap().clone();
+            let global = self.inner.global.clone();
+            tokio::spawn(async move {
+                let res = job::run(&client, &cfg, shared.clone(), resume, token, vec![global, limiter]).await;
+                m.finish(id, &shared, res);
+            });
+        }
+    }
+
+    fn finish(&self, id: u64, shared: &JobShared, res: crate::Result<job::JobOutcome>) {
+        let event = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(e) = st.tasks.get_mut(&id) else { return };
+            e.cancel = None;
+            e.speed = 0.0;
+            e.rec.path = shared.final_path.lock().unwrap().clone().or(e.rec.path.take());
+            e.rec.total = shared.total();
+            e.rec.downloaded = shared.downloaded.load(Ordering::Relaxed);
+            e.rec.resumable = shared.info.lock().unwrap().as_ref().map(|i| i.accepts_ranges);
+            let ev = match res {
+                Ok(out) => {
+                    e.rec.status = TaskStatus::Completed;
+                    e.rec.path = Some(out.path);
+                    e.rec.downloaded = out.size;
+                    e.rec.total = Some(out.size);
+                    e.rec.sha256 = out.sha256;
+                    e.rec.checksum_verified = out.checksum_verified;
+                    e.rec.completed_at = Some(now());
+                    e.rec.file_name = e.rec.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+                    if let Some(n) = &e.rec.file_name {
+                        e.rec.category = category_for(n).to_string();
+                    }
+                    Event::Completed { task: view(e) }
+                }
+                Err(EngineError::Cancelled) => {
+                    e.rec.status = TaskStatus::Paused;
+                    Event::Changed { task: view(e) }
+                }
+                Err(err) => {
+                    e.rec.status = TaskStatus::Failed;
+                    e.rec.error = Some(err.to_string());
+                    e.rec.error_code = Some(err.code().to_string());
+                    Event::Failed { task: view(e) }
+                }
+            };
+            st.dirty = true;
+            ev
+        };
+        let _ = self.inner.events.send(event);
+        self.persist();
+        self.pump();
+    }
+
+    fn spawn_ticker(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut last_persist = Instant::now();
+            loop {
+                interval.tick().await;
+                let Some(inner) = weak.upgrade() else { return };
+                let m = Manager { inner };
+                let (tasks, total_speed, idle_now) = {
+                    let mut st = m.inner.state.lock().unwrap();
+                    let now = Instant::now();
+                    let mut out = Vec::new();
+                    let mut total = 0f64;
+                    for e in st.tasks.values_mut().filter(|e| e.cancel.is_some()) {
+                        let d = e.shared.downloaded.load(Ordering::Relaxed);
+                        if let Some((t, prev)) = e.last_sample {
+                            let dt = now.duration_since(t).as_secs_f64().max(0.001);
+                            let inst = d.saturating_sub(prev) as f64 / dt;
+                            e.speed = if e.speed == 0.0 { inst } else { e.speed * 0.7 + inst * 0.3 };
+                        }
+                        e.last_sample = Some((now, d));
+                        e.rec.downloaded = d;
+                        e.rec.total = e.shared.total();
+                        // Persist the chosen path immediately so a crash resumes into the
+                        // same part file instead of starting a new "(1)" copy.
+                        if e.rec.path.is_none() {
+                            e.rec.path = e.shared.final_path.lock().unwrap().clone();
+                        }
+                        total += e.speed;
+                        out.push(view(e));
+                    }
+                    let busy = st.tasks.values().any(|e| matches!(e.rec.status, TaskStatus::Downloading | TaskStatus::Queued));
+                    let idle_now = st.was_busy && !busy;
+                    if idle_now {
+                        st.was_busy = false;
+                    }
+                    if !out.is_empty() {
+                        st.dirty = true;
+                    }
+                    (out, total as u64, idle_now)
+                };
+                if !tasks.is_empty() {
+                    let _ = m.inner.events.send(Event::Tick { tasks, total_speed });
+                }
+                if idle_now {
+                    let _ = m.inner.events.send(Event::QueueIdle);
+                }
+                if last_persist.elapsed() > Duration::from_secs(3) {
+                    m.persist();
+                    last_persist = Instant::now();
+                }
+            }
+        });
+    }
+
+    fn persist(&self) {
+        let bytes = {
+            let mut st = self.inner.state.lock().unwrap();
+            if !st.dirty {
+                return;
+            }
+            st.dirty = false;
+            store_bytes(&st)
+        };
+        let path = self.inner.data_dir.join("tasks.json");
+        // Off the async threads; atomic so a crash never leaves a truncated history.
+        std::thread::spawn(move || {
+            static LOCK: Mutex<()> = Mutex::new(());
+            let _g = LOCK.lock().unwrap();
+            let _ = atomic_write(&path, &bytes);
+        });
+    }
+
+    fn persist_force(&self) {
+        let bytes = store_bytes(&self.inner.state.lock().unwrap());
+        let _ = atomic_write(&self.inner.data_dir.join("tasks.json"), &bytes);
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
+    }
+}
+
+fn store_bytes(st: &State) -> Vec<u8> {
+    let store = Store { next_id: st.next_id, tasks: st.tasks.values().map(|e| e.rec.clone()).collect() };
+    serde_json::to_vec(&store).expect("serialize store")
+}
+
+fn view(e: &Entry) -> TaskView {
+    let r = &e.rec;
+    let active = e.cancel.is_some();
+    let downloaded = if active { e.shared.downloaded.load(Ordering::Relaxed) } else { r.downloaded };
+    let total = if active { e.shared.total().or(r.total) } else { r.total };
+    let speed = e.speed.max(0.0) as u64;
+    let eta_secs = match (total, speed) {
+        (Some(t), s) if s > 0 && t >= downloaded => Some((t - downloaded) / s),
+        _ => None,
+    };
+    let name = r
+        .path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .or_else(|| r.file_name.clone())
+        .or_else(|| url::Url::parse(&r.url).ok().and_then(|u| crate::probe::filename_from_url(&u)))
+        .unwrap_or_else(|| "download".into());
+    TaskView {
+        id: r.id,
+        url: r.url.clone(),
+        host: url::Url::parse(&r.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
+        executable: crate::fsutil::is_executable_name(&name),
+        name,
+        path: r.path.clone(),
+        dir: r.dir.clone(),
+        status: r.status,
+        phase: if active { e.shared.phase() } else { Phase::Idle },
+        total,
+        downloaded,
+        speed,
+        eta_secs,
+        connections: if active { e.shared.active_connections.load(Ordering::Relaxed) } else { 0 },
+        retries: e.shared.retries.load(Ordering::Relaxed),
+        error: r.error.clone(),
+        error_code: r.error_code.clone(),
+        category: r.category.clone(),
+        created_at: r.created_at,
+        completed_at: r.completed_at,
+        sha256: r.sha256.clone(),
+        checksum_verified: r.checksum_verified,
+        resumable: r.resumable.or_else(|| e.shared.info.lock().unwrap().as_ref().map(|i| i.accepts_ranges)),
+    }
+}

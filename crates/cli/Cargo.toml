@@ -1,0 +1,15 @@
+[package]
+name = "devidm-cli"
+description = "Devidm command-line downloader and benchmark tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "devidm"
+path = "src/main.rs"
+
+[dependencies]
+devidm-engine = { path = "../engine" }
+tokio = { workspace = true, features = ["signal"] }
+tokio-util = { workspace = true }

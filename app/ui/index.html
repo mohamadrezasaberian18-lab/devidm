@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Devidm</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="7"/><path d="M12 5.5v8.2M8 10l4 4 4-4M7.7 18h8.6"/></svg>
+      <span data-tauri-drag-region>Devidm</span>
+    </div>
+    <div class="search" data-tauri-drag-region>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
+      <input id="search" type="search" placeholder="Search downloads" autocomplete="off" spellcheck="false" />
+      <kbd>Ctrl K</kbd>
+    </div>
+    <div class="winctl">
+      <button id="win-min" aria-label="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+      <button id="win-max" aria-label="Maximize"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7"/></svg></button>
+      <button id="win-close" class="close" aria-label="Close"><svg viewBox="0 0 12 12"><path d="m3 3 6 6M9 3 3 9"/></svg></button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar">
+      <button class="primary add" id="btn-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New download<kbd>Ctrl N</kbd></button>
+      <div class="nav-group">
+        <a class="nav active" data-filter="all"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>All<span class="count" data-count="all"></span></a>
+        <a class="nav" data-filter="active"><svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>Downloading<span class="count" data-count="active"></span></a>
+        <a class="nav" data-filter="waiting"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>Paused &amp; queued<span class="count" data-count="waiting"></span></a>
+        <a class="nav" data-filter="completed"><svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>Completed<span class="count" data-count="completed"></span></a>
+        <a class="nav" data-filter="failed"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.5M12 16h.01"/></svg>Needs attention<span class="count" data-count="failed"></span></a>
+      </div>
+      <div class="nav-label">Categories</div>
+      <div class="nav-group" id="categories"></div>
+      <div class="spacer"></div>
+      <div class="nav-group">
+        <a class="nav" data-view="browser"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.5 2.6 2.5 13.4 0 16M12 4c-2.5 2.6-2.5 13.4 0 16"/></svg>Browser<span class="dot" id="browser-dot"></span></a>
+        <a class="nav" data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>Settings</a>
+      </div>
+      <div class="sidebar-foot">
+        <div class="foot-speed" id="foot-speed">Idle</div>
+        <div class="foot-sub" id="foot-sub">Devidm</div>
+      </div>
+    </nav>
+
+    <main class="main">
+      <!-- downloads view -->
+      <section class="view" id="view-downloads">
+        <div class="view-head">
+          <div>
+            <h1 id="list-title">All downloads</h1>
+            <p class="sub" id="list-sub">—</p>
+          </div>
+          <div class="actions">
+            <button class="ghost" id="btn-resume-all" title="Resume all"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></svg>Resume all</button>
+            <button class="ghost" id="btn-pause-all" title="Pause all"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>Pause all</button>
+            <label class="select-wrap" title="One-time action when the queue finishes">
+              <span>When done</span>
+              <select id="after-completion">
+                <option value="none">Do nothing</option>
+                <option value="notify">Notify</option>
+                <option value="sleep">Sleep</option>
+                <option value="hibernate">Hibernate</option>
+                <option value="shutdown">Shut down</option>
+              </select>
+            </label>
+            <button class="ghost icon" id="btn-clear" title="Clear completed from list (files are kept)"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12"/></svg></button>
+          </div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-stats">
+            <div><span class="label">Total speed</span><span class="big" id="stat-speed">0 B/s</span></div>
+            <div><span class="label">Active</span><span class="mid" id="stat-active">0</span></div>
+            <div><span class="label">Remaining</span><span class="mid" id="stat-remaining">—</span></div>
+            <div><span class="label">Peak (60 s)</span><span class="mid" id="stat-peak">—</span></div>
+          </div>
+          <canvas id="chart" height="96"></canvas>
+        </div>
+
+        <div class="list" id="list"></div>
+        <div class="empty" id="empty">
+          <svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>
+          <h2>No downloads here</h2>
+          <p>Paste a link with <kbd>Ctrl V</kbd>, drop one onto this window, or use “Download with Devidm” in your browser.</p>
+        </div>
+      </section>
+
+      <!-- settings view -->
+      <section class="view hidden" id="view-settings">
+        <div class="view-head"><div><h1>Settings</h1><p class="sub">Changes apply immediately to new connections.</p></div>
+          <div class="actions"><button class="primary" id="btn-save-settings">Save changes</button></div></div>
+        <div class="settings">
+          <div class="card">
+            <h3>Downloads</h3>
+            <div class="field"><label>Download folder</label><div class="row"><input id="s-dir" type="text" spellcheck="false" /><button class="ghost" id="s-dir-pick">Browse</button></div></div>
+            <div class="toggle-row"><div><b>Organize by category</b><p>Video, Music, Archives, Documents, Programs, Images go to their own sub-folders.</p></div><input type="checkbox" class="switch" id="s-organize" /></div>
+            <div class="grid2">
+              <div class="field"><label>Simultaneous downloads</label><input id="s-concurrent" type="number" min="1" max="32" /></div>
+              <div class="field"><label>Max connections per download</label><input id="s-conns" type="number" min="1" max="32" /></div>
+              <div class="field"><label>Speed limit (KB/s, 0 = unlimited)</label><input id="s-limit" type="number" min="0" /></div>
+              <div class="field"><label>Retries per connection</label><input id="s-retries" type="number" min="0" max="100" /></div>
+            </div>
+            <div class="toggle-row"><div><b>Compute SHA-256 for every download</b><p>Shown in details. Downloads with a supplied checksum are always verified.</p></div><input type="checkbox" class="switch" id="s-sha" /></div>
+            <div class="toggle-row"><div><b>Resume unfinished downloads on start</b><p>Recovers automatically after a crash, restart or power loss.</p></div><input type="checkbox" class="switch" id="s-autoresume" /></div>
+          </div>
+          <div class="card">
+            <h3>Network</h3>
+            <div class="field"><label>Proxy (blank = system proxy)</label><input id="s-proxy" type="text" placeholder="http://host:8080 or socks5://host:1080" spellcheck="false" /></div>
+            <div class="field"><label>User agent</label><input id="s-ua" type="text" spellcheck="false" /></div>
+            <div class="grid2">
+              <div class="field"><label>Stall timeout (seconds)</label><input id="s-stall" type="number" min="5" max="600" /></div>
+              <div class="toggle-row compact"><div><b>IPv4 only</b></div><input type="checkbox" class="switch" id="s-ipv4" /></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Schedule</h3>
+            <div class="toggle-row"><div><b>Run downloads on a schedule</b><p>Resume everything at the start time and pause at the stop time, daily.</p></div><input type="checkbox" class="switch" id="s-sched" /></div>
+            <div class="grid2">
+              <div class="field"><label>Start</label><input id="s-sched-start" type="time" /></div>
+              <div class="field"><label>Stop (optional)</label><input id="s-sched-stop" type="time" /></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Application</h3>
+            <div class="field"><label>Theme</label>
+              <div class="seg" id="s-theme"><button data-v="dark">Dark</button><button data-v="light">Light</button><button data-v="system">System</button></div></div>
+            <div class="toggle-row"><div><b>Keep running in the tray when closed</b></div><input type="checkbox" class="switch" id="s-tray" /></div>
+            <div class="toggle-row"><div><b>Notify when a download completes</b></div><input type="checkbox" class="switch" id="s-notify" /></div>
+            <div class="toggle-row"><div><b>Ask before starting browser downloads</b><p>Show the download dialog instead of starting immediately.</p></div><input type="checkbox" class="switch" id="s-confirm" /></div>
+            <p class="fine" id="about">Devidm</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- browser view -->
+      <section class="view hidden" id="view-browser">
+        <div class="view-head"><div><h1>Browser integration</h1><p class="sub">Send downloads from Chrome, Edge, Brave and Firefox to Devidm.</p></div></div>
+        <div class="settings">
+          <div class="card">
+            <h3>Status</h3>
+            <div id="browser-status" class="status-grid"></div>
+            <div class="row gap"><button class="primary" id="btn-register">Connect browsers</button><button class="ghost" id="btn-ext-folder">Open extension folder</button></div>
+            <p class="fine">Connecting writes per-user registry entries that tell each browser where the Devidm helper lives. No administrator rights are needed and nothing listens on the network.</p>
+          </div>
+          <div class="card">
+            <h3>Install the extension</h3>
+            <ol class="steps">
+              <li><b>Chrome, Edge, Brave:</b> open <code>chrome://extensions</code> (or <code>edge://extensions</code>), turn on <i>Developer mode</i>, choose <i>Load unpacked</i> and select the extension folder.</li>
+              <li><b>Firefox:</b> open <code>about:debugging#/runtime/this-firefox</code>, choose <i>Load Temporary Add-on</i> and select <code>manifest.json</code> in the extension folder.</li>
+              <li>Click <b>Connect browsers</b> above, then the Devidm toolbar button should show <i>Connected</i>.</li>
+            </ol>
+            <p class="fine">Store listings (Chrome Web Store, Edge Add-ons, Firefox AMO) require publisher accounts and review; until then the extension is installed from the folder above.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="drawer hidden" id="drawer">
+      <div class="drawer-head">
+        <div class="drawer-title"><span class="cat-icon" id="d-icon"></span><div><h2 id="d-name">—</h2><p class="sub" id="d-status">—</p></div></div>
+        <button class="ghost icon" id="d-close" aria-label="Close details"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="drawer-body">
+        <div class="d-progress"><div class="bar"><i id="d-bar"></i></div><div class="d-progress-row"><span id="d-pct">0%</span><span id="d-bytes">—</span></div></div>
+        <div class="d-actions" id="d-actions"></div>
+        <div class="d-section"><h4>Segments</h4><canvas id="d-segments" height="28"></canvas><p class="fine" id="d-seg-caption">—</p></div>
+        <div class="d-section"><h4>Transfer</h4><dl class="kv" id="d-kv"></dl></div>
+        <div class="d-section hidden" id="d-diag"><h4>Diagnosis</h4><div class="diag" id="d-diag-body"></div></div>
+        <div class="d-section hidden" id="d-refresh"><h4>Refresh address</h4><div class="row"><input id="d-refresh-url" type="text" placeholder="Paste a fresh link to the same file" spellcheck="false" /><button class="ghost" id="d-refresh-go">Use</button></div></div>
+        <div class="d-section"><h4>Limits for this download</h4><div class="grid2">
+          <div class="field"><label>Speed (KB/s, 0 = none)</label><input id="d-limit" type="number" min="0" /></div>
+          <div class="field"><label>Connections</label><input id="d-conns" type="number" min="1" max="32" /></div></div>
+          <button class="ghost small" id="d-limits-save">Apply</button></div>
+        <div class="d-section"><h4>Server response</h4><dl class="kv mono" id="d-headers"></dl></div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="m-title">
+      <h2 id="m-title">New download</h2>
+      <div class="field"><label>Address</label><textarea id="m-url" rows="3" placeholder="https://… (one per line for several files)" spellcheck="false"></textarea></div>
+      <div class="field"><label>Save to</label><div class="row"><input id="m-dir" type="text" placeholder="Automatic (by category)" spellcheck="false" /><button class="ghost" id="m-dir-pick">Browse</button></div></div>
+      <div class="grid2">
+        <div class="field"><label>File name</label><input id="m-name" type="text" placeholder="From server" spellcheck="false" /></div>
+        <div class="field"><label>Connections</label><input id="m-conns" type="number" min="1" max="32" placeholder="Default" /></div>
+      </div>
+      <div class="field"><label>Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verifies the file after download" spellcheck="false" /></div>
+      <div class="toggle-row compact"><div><b>Add paused</b></div><input type="checkbox" class="switch" id="m-paused" /></div>
+      <p class="error-text hidden" id="m-error"></p>
+      <div class="modal-actions"><button class="ghost" id="m-cancel">Cancel</button><button class="primary" id="m-ok">Download</button></div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

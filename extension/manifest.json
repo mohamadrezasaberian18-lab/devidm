@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "Devidm",
+  "short_name": "Devidm",
+  "version": "0.1.0",
+  "description": "Send downloads to the Devidm download manager.",
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "nativeMessaging",
+    "storage",
+    "cookies"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Devidm",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "devidm@devidm.app",
+      "strict_min_version": "121.0"
+    }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2jHb5vwIxNg1/iGehV6WVY+GrnGy2CREijPdbDdj171z2cdJhq8sVkVCh0tq7Gv+uRwKyuTysBnjJQQkySwHUFm80NvBSidV8Ks7yTRNFYl6zuXt9qcoHpMQbeH7k8SXqNaGzbUGdaCtjgp43aPkND/C0pW4xsjZ10blxCFQiJXM1NEpXAorHapDQQFvM3IQseZeJ4ZMAs7t6Zgv0QGTkArAmLVM4MUVOufEUBm65+N/swpboQZzJc1y60g1eC1WOz/PRRJSlwQRqQ/prNiLIQQzFe/3dODM3EqNgWjLHlMqCaat1Gh0s0weSJhCzpmvxpCGoqtTKFDamzjNeQexXwIDAQAB"
+}

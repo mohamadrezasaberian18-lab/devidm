@@ -1,0 +1,232 @@
+//! Server capability detection: size, range support, validators and filename.
+
+use crate::error::{EngineError, Result};
+use crate::fsutil::sanitize_filename;
+use percent_encoding::percent_decode_str;
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    pub final_url: String,
+    pub total: Option<u64>,
+    pub accepts_ranges: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_type: Option<String>,
+    pub filename: String,
+    pub http_version: String,
+    pub server: Option<String>,
+    /// Selected response headers for the diagnostics panel.
+    pub headers: Vec<(String, String)>,
+}
+
+pub fn parse_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        other => Err(EngineError::UnsupportedScheme(other.to_string())),
+    }
+}
+
+pub(crate) fn base_headers(extra: &[(String, String)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    // Identity encoding: byte offsets must refer to the file, not a compressed stream.
+    h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    for (k, v) in extra {
+        let lk = k.to_ascii_lowercase();
+        // Never let callers override framing headers.
+        if matches!(lk.as_str(), "range" | "accept-encoding" | "host" | "content-length" | "connection") {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            h.insert(name, val);
+        }
+    }
+    h
+}
+
+pub async fn probe(client: &Client, url: &Url, extra: &[(String, String)]) -> Result<ProbeInfo> {
+    let resp = client
+        .get(url.clone())
+        .headers(base_headers(extra))
+        .header(header::RANGE, "bytes=0-0")
+        .send()
+        .await?;
+    let status = resp.status();
+    let final_url = resp.url().clone();
+    let h = resp.headers().clone();
+    let version = format!("{:?}", resp.version());
+    drop(resp); // never read the body of a probe
+
+    let (total, accepts_ranges) = match status {
+        StatusCode::PARTIAL_CONTENT => {
+            let total = h
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total);
+            (total, total.is_some())
+        }
+        s if s.is_success() => (content_length(&h), false),
+        StatusCode::RANGE_NOT_SATISFIABLE => {
+            // Typically a zero-length file. Confirm with a plain GET head-of-stream.
+            let r = client.get(url.clone()).headers(base_headers(extra)).send().await?;
+            let len = content_length(r.headers());
+            (len, false)
+        }
+        s => return Err(status_error(s.as_u16())),
+    };
+
+    let get = |n: header::HeaderName| h.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let content_type = get(header::CONTENT_TYPE);
+    let filename = h
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(filename_from_disposition)
+        .or_else(|| filename_from_url(&final_url))
+        .unwrap_or_else(|| final_url.host_str().unwrap_or("download").to_string());
+    let filename = add_extension_from_mime(sanitize_filename(&filename), content_type.as_deref());
+
+    let interesting = [
+        "content-type", "content-length", "content-range", "accept-ranges", "etag",
+        "last-modified", "server", "cache-control", "content-disposition", "alt-svc",
+    ];
+    let headers = h
+        .iter()
+        .filter(|(k, _)| interesting.contains(&k.as_str()))
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
+        .collect();
+
+    Ok(ProbeInfo {
+        final_url: final_url.to_string(),
+        total,
+        accepts_ranges,
+        etag: get(header::ETAG).filter(|e| !e.starts_with("W/")),
+        last_modified: get(header::LAST_MODIFIED),
+        content_type,
+        filename,
+        http_version: version,
+        server: get(header::SERVER),
+        headers,
+    })
+}
+
+pub(crate) fn status_error(code: u16) -> EngineError {
+    match code {
+        401 | 403 | 404 | 410 => EngineError::LinkExpired(code),
+        429 | 503 => EngineError::Throttled(code),
+        c => EngineError::Http(c),
+    }
+}
+
+fn content_length(h: &HeaderMap) -> Option<u64> {
+    h.get(header::CONTENT_LENGTH)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// "bytes 0-0/12345" -> Some(12345); "bytes 0-0/*" -> None
+pub fn parse_content_range_total(v: &str) -> Option<u64> {
+    let v = v.trim();
+    let rest = v.strip_prefix("bytes")?.trim();
+    let (_, total) = rest.split_once('/')?;
+    total.trim().parse().ok()
+}
+
+/// "bytes 100-199/1000" -> Some(100)
+pub fn parse_content_range_start(v: &str) -> Option<u64> {
+    let rest = v.trim().strip_prefix("bytes")?.trim();
+    let (range, _) = rest.split_once('/')?;
+    range.split_once('-')?.0.trim().parse().ok()
+}
+
+pub fn filename_from_disposition(v: &str) -> Option<String> {
+    // RFC 6266: prefer filename*=UTF-8''percent-encoded over filename="..."
+    let mut plain = None;
+    for part in v.split(';').map(str::trim) {
+        let lower = part.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let val = &part[10..];
+            let val = val.trim_matches('"');
+            let encoded = match val.find("''") {
+                Some(i) => &val[i + 2..],
+                None => val,
+            };
+            let decoded = percent_decode_str(encoded).decode_utf8_lossy().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else if lower.starts_with("filename=") {
+            let val = part[9..].trim().trim_matches('"');
+            if !val.is_empty() {
+                plain = Some(percent_decode_str(val).decode_utf8_lossy().to_string());
+            }
+        }
+    }
+    plain
+}
+
+pub fn filename_from_url(url: &Url) -> Option<String> {
+    let seg = url.path_segments()?.filter(|s| !s.is_empty()).last()?;
+    let decoded = percent_decode_str(seg).decode_utf8_lossy().to_string();
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+fn add_extension_from_mime(name: String, mime: Option<&str>) -> String {
+    if crate::fsutil::split_ext(&name).1.is_some() {
+        return name;
+    }
+    let ext = match mime.map(|m| m.split(';').next().unwrap_or("").trim().to_ascii_lowercase()) {
+        Some(m) => match m.as_str() {
+            "application/zip" => "zip",
+            "application/pdf" => "pdf",
+            "application/x-msdownload" | "application/vnd.microsoft.portable-executable" => "exe",
+            "application/x-7z-compressed" => "7z",
+            "application/gzip" => "gz",
+            "application/x-iso9660-image" => "iso",
+            "video/mp4" => "mp4",
+            "video/webm" => "webm",
+            "video/x-matroska" => "mkv",
+            "audio/mpeg" => "mp3",
+            "audio/flac" => "flac",
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            "text/html" => "html",
+            "text/plain" => "txt",
+            _ => return name,
+        },
+        None => return name,
+    };
+    format!("{name}.{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_range() {
+        assert_eq!(parse_content_range_total("bytes 0-0/12345"), Some(12345));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));
+    }
+
+    #[test]
+    fn disposition() {
+        assert_eq!(filename_from_disposition("attachment; filename=\"a b.zip\"").as_deref(), Some("a b.zip"));
+        assert_eq!(
+            filename_from_disposition("attachment; filename=\"fallback.zip\"; filename*=UTF-8''%E2%82%AC%20rates.zip").as_deref(),
+            Some("€ rates.zip")
+        );
+        assert_eq!(filename_from_disposition("inline").as_deref(), None);
+    }
+
+    #[test]
+    fn url_name() {
+        let u = Url::parse("https://x.test/files/My%20File.iso?token=1").unwrap();
+        assert_eq!(filename_from_url(&u).as_deref(), Some("My File.iso"));
+    }
+}
