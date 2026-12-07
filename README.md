@@ -76,7 +76,7 @@ Extension → `runtime.sendNativeMessage("com.devidm.host")` → `devidm-nmh.exe
 
 So Devidm runs at the line's full speed. Extra connections only help when the *server* limits each connection (common on file hosts and CDNs). There they are added automatically until the line is full. **No download manager can exceed the line's capacity, and the numbers above don't claim to.** Throughput on this line varied between runs (curl alone: 15–36 s for the same file).
 
-**Installer:** `dist/Devidm_0.1.0_x64-setup.exe` (NSIS, per-user, 2.41 MB, SHA-256 `29381d46…2d5ec9`), built from the final code above. The contents were checked with 7-Zip: app, `devidm-nmh.exe`, extension, uninstaller. **It has not been run on this machine and is not code-signed.**
+**Installer:** `dist/Devidm_0.1.0_x64-setup.exe` (NSIS, per-user, 2.41 MB, SHA-256 `29381d46…2d5ec9`), built from the final code above. The contents were checked with 7-Zip: app, `devidm-nmh.exe`, extension, uninstaller. It was installed silently (`/S`) on this machine: it creates the per-user install in `%LOCALAPPDATA%\Devidm`, a Start-menu shortcut and an uninstall entry, and the app launched and rendered correctly in its native window. **It is not code-signed**, so Windows SmartScreen will warn on first run.
 
 ## Building
 
@@ -100,5 +100,5 @@ Browser setup: open Devidm → **Browser** → *Connect browsers* (writes per-us
 - **Persistence:** JSON files, not SQLite. Fine for thousands of entries; SQLite plus history search and tags is the next step.
 - **Not built:** compact floating window, file/protocol associations, clipboard watcher, per-site folders and naming rules, auto-updater, AI features.
 - **Store releases:** extensions are not published to any store, and the installer is unsigned (no certificate available).
-- **Unverified UI paths:** the native window was not screenshotted (the UI was reviewed in a browser preview with sample data). Tray, notifications, taskbar progress and the scheduler compile and are wired up but were not exercised by hand. The linker reports "multiple non-default manifests" under MinGW; the app runs, but native dialogs should be checked, or build with the MSVC toolchain.
+- **Unverified UI paths:** the native window was checked after install, but the UI was mostly reviewed in a browser preview with sample data. Tray, notifications, taskbar progress and the scheduler compile and are wired up but were not exercised by hand. The linker reports "multiple non-default manifests" under MinGW; the app runs, but native dialogs should be checked, or build with the MSVC toolchain.
 - **Not cross-platform yet:** macOS/Linux builds need the Unix-socket IPC (stubbed in `ipc.rs`).
