@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Devidm</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="prompt.css" />
+</head>
+<body class="clip">
+  <main class="card" role="alertdialog" aria-labelledby="clip-title" aria-describedby="clip-name">
+    <header>
+      <span class="who"><span class="p-mark" data-logo="loader"></span><span class="eyebrow" id="clip-title">Link copied</span></span>
+      <button class="x" id="clip-x" aria-label="Dismiss">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="file">
+      <div class="name" id="clip-name"></div>
+      <div class="host" id="clip-host"></div>
+    </div>
+    <div class="actions">
+      <button class="solid" id="clip-now">Download now</button>
+      <button class="line" id="clip-queue">Add to queue</button>
+      <button class="quiet" id="clip-ignore">Ignore</button>
+    </div>
+    <div class="timer" aria-hidden="true"><i id="clip-timer"></i></div>
+  </main>
+  <script src="brand.js"></script>
+  <script src="prompt.js"></script>
+</body>
+</html>

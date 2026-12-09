@@ -1,0 +1,37 @@
+/* Clipboard prompt: a small floating card. Uses the main design tokens (styles.css). */
+body.clip { background: transparent; }
+.card {
+  position: fixed; inset: 0; display: flex; flex-direction: column; gap: 12px;
+  padding: 16px 18px 0; background: var(--surface); border: 1px solid var(--line-2);
+  border-radius: var(--r-lg); overflow: hidden; box-shadow: var(--shadow);
+  animation: rise .28s var(--ease);
+}
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+html[data-motion="reduced"] .card { animation: none; } html[data-motion="reduced"] .timer i { transition: none !important; }
+
+.card header { display: flex; align-items: center; justify-content: space-between; }
+.eyebrow { font: 600 11px var(--font); letter-spacing: .12em; text-transform: uppercase; color: var(--text-3); }
+.x { width: 26px; height: 26px; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--text-3); }
+.x:hover { background: var(--surface-3); color: var(--text); }
+.x:focus-visible, .actions button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+.file { min-width: 0; }
+.name { font: 600 15px var(--font-display); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.host { margin-top: 2px; color: var(--text-2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.actions { display: flex; gap: 8px; margin-top: auto; padding-bottom: 14px; }
+.actions button { height: 34px; padding: 0 14px; border-radius: var(--r-sm); font-weight: 550; transition: background .15s, border-color .15s; }
+.solid { background: var(--accent); color: var(--accent-text); }
+.solid:hover { opacity: .88; }
+.line { border: 1px solid var(--line-2); }
+.line:hover { background: var(--surface-3); }
+.quiet { margin-left: auto; color: var(--text-2); }
+.quiet:hover { color: var(--text); }
+
+.timer { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--track); }
+.timer i { display: block; height: 100%; width: 100%; background: var(--fill); transform-origin: left; transition: transform 15s linear; }
+.timer i.run { transform: scaleX(0); }
+
+.who { display: flex; align-items: center; gap: 9px; color: var(--text); }
+.p-mark { width: 20px; height: 18px; display: block; }
+.p-mark .logo-mark { width: 100%; height: 100%; }

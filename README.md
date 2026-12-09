@@ -47,7 +47,49 @@ Extension → `runtime.sendNativeMessage("com.devidm.host")` → `devidm-nmh.exe
 - The extension forwards the page's cookies, referrer and user agent, so downloads behind a login work.
 - If the app is unreachable, the download goes back to the browser.
 
+### Clipboard links (`app/src-tauri/src/clipboard.rs`)
+Copy a link to a file and a small non-focusable card offers **Download now**, **Add to queue** or **Ignore**; for a video-site link it offers **Choose quality**, which opens the video options.
+- The clipboard is read only when Windows reports a change (`GetClipboardSequenceNumber`), never on a timer. Copies flagged "exclude from monitoring" (password managers) and copies made while a Devidm window is the active window are skipped.
+- Only direct links to common file types (and known video-site pages) match; ordinary web pages, GitHub blobs and prose do not. Nothing is logged or stored.
+- A link is offered once per session, and never when the same address is already queued, running or paused.
+- Switch off in Settings. `DEVIDM_DEBUG_CLIP=1` prints why a copy was skipped (never the text).
+
+### Video and audio (`crates/engine/src/media.rs`, `mediatools.rs`)
+Media downloads run yt-dlp (and FFmpeg for merging and conversion) as a supervised child process, as ordinary tasks: same queue, pause/resume, history, progress and events.
+- **Inspect before download:** quality choices come from the formats the site actually offers (e.g. 4K60 HDR, 1080p60, 360p, audio-only MP3/M4A); an estimated size is shown where the site reports one. Playlists, subtitles, chapters, embedded metadata/thumbnail and SponsorBlock are options.
+- **Tools install into `<data>/tools`,** from the yt-dlp and yt-dlp/FFmpeg-Builds GitHub releases, and each file is verified against the publisher's SHA-256 before it is moved into place. No admin rights, nothing outside the data folder.
+- **Safe invocation:** the address always follows `--`; every option is validated against a whitelist; yt-dlp's config files are ignored; cookies are never put on a command line.
+- **Pause** kills the whole process tree; **resume** reuses a per-task partial folder (`.devidm-media-<id>`), which removing the task deletes.
+- **DRM and access checks are never bypassed.** DRM-protected streams are refused with an explanation. Bot checks, private and members-only videos are reported plainly; Devidm cannot sign in to sites yet.
+
+### Hugging Face models (`crates/engine/src/hf.rs`)
+Add dialog → **Hugging Face model** (or paste a model page and press Download). Devidm lists the repository, offers one choice per GGUF quantisation (smallest first, shards grouped), the safetensors weights with config and tokenizer, config only, or all files, plus a per-file checklist.
+- Files are ordinary tasks (queue, pause/resume, segmented download) saved to `Models\owner__name\…`; the **Models** category holds `.gguf`, `.safetensors`, `.onnx`, `.pt`…
+- Large files are verified against the SHA-256 Hugging Face publishes for them. Small files have no published SHA-256 and are not verified (the sidebar shows a ✓ only on verified files).
+- Files already present with the right size, or already queued, are skipped and reported.
+- The optional access token (gated or private models) is sent only to huggingface.co. It is stored with the task so a paused download can resume, in the same file as browser cookies for other downloads.
+- Repository names and file paths are validated; traversal paths (`..`, drive letters, backslashes) are refused.
+
+### Command line (`devidm-cli.exe`, installed next to Devidm.exe)
+`devidm-cli get <url>` downloads on its own (no app needed). Every other command controls the **running app**, so the CLI, the window and the browser share one queue and history:
+`list`, `status <id>`, `add <url>…`, `video <url> [--inspect] [-q 1080p] [--audio mp3]`, `model <owner/name> [--list] [--preset Q4_K_M]`, `pause|resume <id>|--all`, `remove <id> [--delete-file]`, `wait <id>` (exit 0 completed, 1 failed), `stats`, `settings`. Add `--json` for scripts. Run `devidm-cli --help` for the full list (examples below write `devidm` for short; a source build produces `devidm.exe`).
+The CLI talks to the app over the same token-protected named pipe as the browser, through a separate `ctl` command that the browser's native host never forwards, so the extension cannot reach it. Gated-model tokens come from the `HF_TOKEN` environment variable (preferred over `--token`, which is visible in the process list).
+
+### MCP server for AI assistants (`devidm mcp`)
+A local Model Context Protocol server on stdin/stdout. Register it with an MCP client, for example:
+```json
+{ "mcpServers": { "devidm": { "command": "C:\\Users\\<you>\\AppData\\Local\\Devidm\\devidm-cli.exe", "args": ["mcp"] } } }
+```
+Tools: `list_downloads`, `get_download`, `get_stats`, `add_download`, `inspect_video`, `download_video`, `inspect_model`, `download_model`, `pause_download`, `resume_download`, `remove_download`. The Devidm app must be running.
+It is deliberately narrower than the CLI, because the caller is an assistant rather than you:
+- **No tool deletes files, changes settings, runs commands or reads files.** `remove_download` only removes the list entry; a `delete_file` argument is ignored.
+- Downloads go to your download folder or a validated sub-folder of it (`..`, drive letters, absolute paths refused).
+- Addresses must be http(s) and must not point at this computer or a private network: loopback, private, link-local (cloud metadata), carrier-grade NAT, unique-local IPv6, `.local`/`.internal`/single-label names, and numeric tricks such as `2130706433` or `127.1`. Host names are resolved and every address checked. *Limit:* a name that changes its answer between this check and the download (DNS rebinding) is not caught.
+- A Hugging Face token comes only from the server's own `HF_TOKEN` environment variable, never from tool arguments, so it never passes through the model.
+- Everything it queues is labelled `mcp` and appears in the app like any other download. There is no per-request confirmation prompt yet.
+
 ### Security
+- A credential (`Authorization`, `Cookie`) set for a download is dropped if the download is redirected to a different host, port or scheme (a test with two local servers covers it; it found and fixed a real leak where the redirected address was fetched with the original headers).
 - Untrusted filenames are sanitized: separators, `..`, control and bidi-override characters, Windows reserved names (`CON`, `NUL`…), trailing dots, and length.
 - The UI escapes every server-supplied string and runs under a strict CSP with no inline script.
 - Downloaded files are never executed automatically. Opening an executable requires a warning dialog, enforced again in the backend.
@@ -76,7 +118,9 @@ Extension → `runtime.sendNativeMessage("com.devidm.host")` → `devidm-nmh.exe
 
 So Devidm runs at the line's full speed. Extra connections only help when the *server* limits each connection (common on file hosts and CDNs). There they are added automatically until the line is full. **No download manager can exceed the line's capacity, and the numbers above don't claim to.** Throughput on this line varied between runs (curl alone: 15–36 s for the same file).
 
-**Installer:** `dist/Devidm_0.1.0_x64-setup.exe` (NSIS, per-user, 2.41 MB, SHA-256 `29381d46…2d5ec9`), built from the final code above. The contents were checked with 7-Zip: app, `devidm-nmh.exe`, extension, uninstaller. It was installed silently (`/S`) on this machine: it creates the per-user install in `%LOCALAPPDATA%\Devidm`, a Start-menu shortcut and an uninstall entry, and the app launched and rendered correctly in its native window. **It is not code-signed**, so Windows SmartScreen will warn on first run.
+**Installer (0.2.0):** `dist/Devidm_0.2.0_x64-setup.exe` (NSIS, per-user, 2.72 MB, SHA-256 `B03AF304335EDD4666FE688F9E8B43E92EDD8E817B3857B29FBD152B05864894`). It now also installs `devidm-cli.exe` (CLI and MCP server). Smoke-tested from the release build: the app starts, the bundled CLI controls it, and the UI debug port stays closed in release builds. **The 0.2.0 installer itself was not run on a machine** (an install would replace the existing 0.1.0 and its data); the 0.1.0 installer verification below used the same NSIS configuration.
+
+**Installer (0.1.0, previous):** `dist/Devidm_0.1.0_x64-setup.exe` (NSIS, per-user, 2.41 MB, SHA-256 `29381d46…2d5ec9`), built from the final code above. The contents were checked with 7-Zip: app, `devidm-nmh.exe`, extension, uninstaller. It was installed silently (`/S`) on this machine: it creates the per-user install in `%LOCALAPPDATA%\Devidm`, a Start-menu shortcut and an uninstall entry, and the app launched and rendered correctly in its native window. **It is not code-signed**, so Windows SmartScreen will warn on first run.
 
 ## Building
 
@@ -93,12 +137,40 @@ cargo run --release -p devidm-cli -- get <url> -c 16 --hash   # -c is the ceilin
 
 Browser setup: open Devidm → **Browser** → *Connect browsers* (writes per-user HKCU native-messaging keys). Then load `extension/` unpacked (Chromium) or as a temporary add-on (Firefox). The extension ID is fixed by the key in `manifest.json`: `jblbceieencnjmgcgmjgffhkckdfhdhb`.
 
+### Added in this round (2026-12-09), and how each was verified
+| Feature | Verified how |
+|---|---|
+| Clipboard prompt (file links) | Unit tests for detection; real app: copied a link, clicked **Download now** with a real mouse click, 8 MB file downloaded, SHA-256 identical; **Add to queue** created a paused task; repeat copy showed no prompt |
+| Duplicate prevention | Unit test; real app skipped an already-downloading link. The browser-extension path compiles but was **not** exercised in a real browser |
+| Tool installer | Real run: yt-dlp (23 MB) and FFmpeg (206 MB) downloaded, checksum-verified, installed; hostile-archive unit test |
+| Video from a real site | archive.org's CC-BY *Big Buck Bunny*: inspect, 360p download (61.9 MB), FFprobe confirmed video+audio and a 596 s duration |
+| Merge, MP3, pause/resume, cleanup | Real yt-dlp + FFmpeg on a locally served HLS stream with separate video and audio (**synthetic test pattern, not a real site**) |
+| Video UI | Real app driven through WebView2's debug port (debug builds only): options, quality list, download, completion, error display |
+| Hugging Face (engine) | Real huggingface.co: `ggml-org/tiny-llamas` Q4_0 (19 MB, checksum verified, GGUF magic checked) and `hf-internal-testing/tiny-random-gpt2` (7 files incl. nested paths, safetensors checksum verified, second run skipped everything); missing repo and traversal path refused |
+| Hugging Face (UI) | Real app: pasted a model page, pressed Download, chooser opened, picked Q4_0, downloaded, appeared under **Models** with the SHA-256 badge |
+| Token not leaked on redirect | Integration test with two local servers (hub and "CDN"): the hub gets the token, the CDN never does |
+| CLI against the real app | `devidm.exe` with the app running (isolated data folder): add, duplicate detection, list, status, `wait` exit codes, stats, model list and download; real mid-download **pause** (bytes frozen at 4,653,056 while paused), **resume** from 28% not 0, final file SHA-256 identical to the source; `remove` kept the file; "app not running" reported plainly |
+| MCP over the real process | JSON-RPC to `devidm.exe mcp` → running app: handshake, tool list, listing, a real public HTTPS download into a sub-folder, Hugging Face preset download; loopback, cloud-metadata address, 6 folder-escape attempts and 3 file-name tricks all refused; no delete/settings/exec tool exists |
+| YouTube | **Not verified.** From the test connection YouTube answered "sign in to confirm you're not a bot"; Devidm reports this and does not work around it |
+
+Run the real-network tests with `DEVIDM_MEDIA_TEST_DIR=<scratch folder> cargo test -p devidm-engine --test media_real -- --ignored --test-threads=1`.
+`DEVIDM_DATA_DIR` moves the app's data folder (used for isolated tests). `DEVIDM_DEBUG_PORT` (debug builds only) opens the UI debug port.
+
 ## Not done yet (honest list)
 - **Torrent/magnet:** not implemented. Plan: librqbit (Rust) as a separate job type.
-- **Media:** only direct `<video>`/`<audio>` sources via the context menu. No HLS/DASH, quality picker, subtitles or merging yet (would need ffmpeg). DRM-protected streams are out of scope by design.
+- **Media:** no signed-in downloads (cookies), no automatic detection of media on pages from the browser extension, and the quality picker is only in the Add dialog. DRM-protected streams are out of scope by design.
 - **Protocols:** HTTP/1.1 only for downloads (chosen for real parallel TCP connections). No HTTP/3, FTP/SFTP or mirror lists.
 - **Persistence:** JSON files, not SQLite. Fine for thousands of entries; SQLite plus history search and tags is the next step.
 - **Not built:** compact floating window, file/protocol associations, clipboard watcher, per-site folders and naming rules, auto-updater, AI features.
 - **Store releases:** extensions are not published to any store, and the installer is unsigned (no certificate available).
 - **Unverified UI paths:** the native window was checked after install, but the UI was mostly reviewed in a browser preview with sample data. Tray, notifications, taskbar progress and the scheduler compile and are wired up but were not exercised by hand. The linker reports "multiple non-default manifests" under MinGW; the app runs, but native dialogs should be checked, or build with the MSVC toolchain.
 - **Not cross-platform yet:** macOS/Linux builds need the Unix-socket IPC (stubbed in `ipc.rs`).
+
+## Identity and motion
+
+The logo, icons and installer art come from the identity package in `brand/` (`scripts/gen-brand.mjs` turns it into `app/ui/brand.js`; the Tauri and extension icons were regenerated from it). The logo is inline SVG in `currentColor`, so it follows the dark/light theme.
+
+- **Start-up animation:** the D slides in, the arrow drops into the tray, the wordmark wipes in (about 1.7 s). Click to skip; switch it off in Settings.
+- **Loaders:** the same arrow-into-tray motion is used in lookup/install buttons, the title bar (while downloads run) and the clipboard prompt.
+- **Reduced motion:** Settings › Animations (Follow Windows / Always animate / Reduce). Verified: with Windows "Animation effects" off, the app does not animate; loaders fall back to a soft fade.
+- Verified in the real window by frame capture (splash, title-bar busy state, empty state, settings, light theme). **Not verified:** the clipboard prompt's animated logo and the installer's new header/sidebar art (the 0.2.0 installer was built but not run).

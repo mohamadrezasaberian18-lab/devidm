@@ -7,9 +7,16 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <!-- Start-up screen: the logo draws itself, then this fades away once the app is ready. -->
+  <div id="splash" role="status" aria-label="Starting Devidm">
+    <div class="splash-inner">
+      <span class="splash-mark" data-logo="mark"></span>
+      <span class="splash-word" data-logo="word"></span>
+    </div>
+  </div>
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
-      <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="7"/><path d="M12 5.5v8.2M8 10l4 4 4-4M7.7 18h8.6"/></svg>
+      <span class="brand-mark" data-logo="mark" data-tauri-drag-region></span>
       <span data-tauri-drag-region>Devidm</span>
     </div>
     <div class="search" data-tauri-drag-region>
@@ -84,7 +91,7 @@
 
         <div class="list" id="list"></div>
         <div class="empty" id="empty">
-          <svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>
+          <span class="empty-mark" data-logo="loader"></span>
           <h2>No downloads here</h2>
           <p>Paste a link with <kbd>Ctrl V</kbd>, drop one onto this window, or use “Download with Devidm” in your browser.</p>
         </div>
@@ -129,8 +136,13 @@
             <h3>Application</h3>
             <div class="field"><label>Theme</label>
               <div class="seg" id="s-theme"><button data-v="dark">Dark</button><button data-v="light">Light</button><button data-v="system">System</button></div></div>
+            <div class="field"><label>Animations</label>
+              <div class="seg" id="s-motion"><button data-v="system">Follow Windows</button><button data-v="full">Always animate</button><button data-v="reduced">Reduce</button></div>
+              <p class="fine" id="s-motion-note"></p></div>
             <div class="toggle-row"><div><b>Keep running in the tray when closed</b></div><input type="checkbox" class="switch" id="s-tray" /></div>
             <div class="toggle-row"><div><b>Notify when a download completes</b></div><input type="checkbox" class="switch" id="s-notify" /></div>
+            <div class="toggle-row"><div><b>Offer to download copied links</b><p>When you copy a link to a file, ask whether to download it. The clipboard is read only when it changes, nothing is stored or sent, and copies marked private by password managers are skipped.</p></div><input type="checkbox" class="switch" id="s-clip" /></div>
+            <div class="toggle-row"><div><b>Start-up animation</b><p>Show the animated Devidm logo while the app opens. Click it to skip. Applies on the next start.</p></div><input type="checkbox" class="switch" id="s-intro" /></div>
             <div class="toggle-row"><div><b>Ask before starting browser downloads</b><p>Show the download dialog instead of starting immediately.</p></div><input type="checkbox" class="switch" id="s-confirm" /></div>
             <p class="fine" id="about">Devidm</p>
           </div>
@@ -185,12 +197,45 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="m-title">
       <h2 id="m-title">New download</h2>
       <div class="field"><label>Address</label><textarea id="m-url" rows="3" placeholder="https://… (one per line for several files)" spellcheck="false"></textarea></div>
+      <div class="row gap"><button class="ghost small" id="m-media-fetch" type="button">Video &amp; audio options</button><span class="fine" id="mm-hint">For video sites: choose quality, audio only, subtitles.</span></div>
+      <div class="row gap"><button class="ghost small" id="m-hf-fetch" type="button">Hugging Face model</button><span class="fine">Paste a model page or owner/name: choose GGUF quantisation, weights, tokenizer.</span></div>
+      <div class="media-box hidden" id="m-hf">
+        <div class="media-title" id="mh-title"></div>
+        <div class="fine" id="mh-sub"></div>
+        <div class="field"><label for="mh-token">Access token (only for gated or private models)</label><input id="mh-token" type="password" autocomplete="off" spellcheck="false" placeholder="hf_… (kept only to download these files)" /></div>
+        <div class="hidden" id="mh-choose">
+          <div class="field"><label for="mh-preset">Download</label><select id="mh-preset"></select></div>
+          <div class="hf-files" id="mh-files"></div>
+          <div class="fine" id="mh-total"></div>
+        </div>
+        <div class="row gap"><button class="ghost small" id="mh-list" type="button">List files</button></div>
+      </div>
+      <div class="media-box hidden" id="m-tools">
+        <b>Video tools needed</b>
+        <p class="fine" id="mt-text">Devidm uses yt-dlp and FFmpeg to download video. They install into Devidm's own folder (about 200 MB), and each file is checked against its publisher's checksum first.</p>
+        <div class="bar hidden" id="mt-bar"><i></i></div>
+        <div class="row gap"><button class="primary small" id="mt-install" type="button">Install video tools</button><span class="fine" id="mt-step"></span></div>
+      </div>
+      <div class="media-box hidden" id="m-media">
+        <div class="media-title" id="mm-title"></div>
+        <div class="fine" id="mm-sub"></div>
+        <div class="grid2">
+          <div class="field"><label for="mm-quality">Quality</label><select id="mm-quality"></select></div>
+          <div class="field"><label for="mm-container">Container</label><select id="mm-container"><option value="">Automatic</option><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="webm">WebM</option></select></div>
+        </div>
+        <div class="field hidden" id="mm-subs-field"><label for="mm-subs">Subtitles</label><select id="mm-subs"></select></div>
+        <label class="check"><input type="checkbox" id="mm-meta" checked /> Embed title and details</label>
+        <label class="check"><input type="checkbox" id="mm-thumb" /> Embed thumbnail</label>
+        <label class="check hidden" id="mm-chap-row"><input type="checkbox" id="mm-chap" checked /> Keep chapters</label>
+        <label class="check"><input type="checkbox" id="mm-sb" /> Skip sponsor segments (SponsorBlock)</label>
+        <label class="check hidden" id="mm-list-row"><input type="checkbox" id="mm-list" /> Download the whole playlist (<span id="mm-list-n"></span> videos)</label>
+      </div>
       <div class="field"><label>Save to</label><div class="row"><input id="m-dir" type="text" placeholder="Automatic (by category)" spellcheck="false" /><button class="ghost" id="m-dir-pick">Browse</button></div></div>
-      <div class="grid2">
+      <div class="grid2" id="m-file-opts">
         <div class="field"><label>File name</label><input id="m-name" type="text" placeholder="From server" spellcheck="false" /></div>
         <div class="field"><label>Connections</label><input id="m-conns" type="number" min="1" max="32" placeholder="Default" /></div>
       </div>
-      <div class="field"><label>Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verifies the file after download" spellcheck="false" /></div>
+      <div class="field" id="m-sha-field"><label>Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verifies the file after download" spellcheck="false" /></div>
       <div class="toggle-row compact"><div><b>Add paused</b></div><input type="checkbox" class="switch" id="m-paused" /></div>
       <p class="error-text hidden" id="m-error"></p>
       <div class="modal-actions"><button class="ghost" id="m-cancel">Cancel</button><button class="primary" id="m-ok">Download</button></div>
@@ -198,6 +243,7 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
+  <script src="brand.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -42,9 +42,6 @@ code { font: 12px var(--mono); background: var(--surface-3); padding: 1px 5px; b
 /* titlebar */
 .titlebar { height: 44px; display: flex; align-items: center; gap: 16px; padding-left: 16px; border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 10px; font: 600 14px var(--font-display); letter-spacing: .02em; width: 204px; }
-.mark { width: 22px; height: 22px; }
-.mark rect { fill: var(--text); stroke: none; }
-.mark path { stroke: var(--bg); stroke-width: 2; }
 .search { flex: 1; max-width: 520px; margin: 0 auto; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text-3); transition: border-color .2s; }
 .search:focus-within { border-color: var(--line-2); color: var(--text-2); }
 .search input { flex: 1; background: none; border: 0; outline: 0; height: 100%; }
@@ -198,7 +195,18 @@ h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: v
 @keyframes fadein { from { opacity: 0; } }
 .modal { width: 540px; max-width: calc(100vw - 40px); background: var(--surface); border-radius: 16px; padding: 24px; box-shadow: var(--shadow); animation: pop .3s var(--ease); }
 @keyframes pop { from { transform: translateY(8px) scale(.985); opacity: 0; } }
+.modal { max-height: calc(100vh - 40px); overflow-y: auto; }
 .modal h2 { margin-bottom: 18px; font-size: 18px; }
+.field select { height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--bg); outline: 0; width: 100%; cursor: pointer; }
+.field select:focus-visible, .check input:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.field select option { background: var(--surface-2); }
+.media-box { border: 1px solid var(--line-2); border-radius: var(--r); padding: 14px 14px 6px; margin-bottom: 14px; background: var(--bg); }
+.media-box .bar { margin: 10px 0; }
+.media-title { font: 600 14px var(--font-display); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+.media-box .fine { margin: 2px 0 12px; }
+.check { display: flex; align-items: center; gap: 9px; padding: 5px 0; color: var(--text-2); cursor: pointer; font-size: 13px; }
+.check input { accent-color: var(--text); width: 15px; height: 15px; }
+button.primary.small { height: 28px; font-size: 12.5px; padding: 0 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
 /* toasts */
@@ -214,4 +222,88 @@ body.dragging .main { outline: 1.5px dashed var(--text-3); outline-offset: -12px
 ::-webkit-scrollbar-track { background: transparent; }
 
 @media (max-width: 980px) { .view { padding: 20px; } .item { grid-template-columns: 36px minmax(0, 1fr) 96px auto; } .chart-stats { gap: 12px 24px; } }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+/* Reduced motion. brand.js sets html[data-motion] to "full" or "reduced" from the Animations setting
+   (default: follow Windows' "Animation effects"). Reduced removes movement; the loaders keep a soft fade
+   so that "working" is still visible. */
+html[data-motion="reduced"] * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+@keyframes arrow-pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+html[data-motion="reduced"] .is-loader .logo-arrow, html[data-motion="reduced"] body.busy .brand-mark .logo-arrow { animation: arrow-pulse 1.6s ease-in-out infinite !important; }
+
+/* Hugging Face file list */
+.hf-files { max-height: 190px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r); padding: 4px 10px; margin: 8px 0 6px; }
+.hf-files .check { padding: 4px 0; }
+.hf-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
+.hf-size { color: var(--text-3, #888); font-size: 12px; white-space: nowrap; }
+
+/* =====================================================================================
+   Brand and motion. The logo is inline SVG (brand.js) in currentColor, so it follows the theme.
+   Every animation lives in @keyframes (never in a base style), so with reduced motion the
+   elements simply show their final state.
+   ===================================================================================== */
+.logo-mark, .logo-word { display: block; overflow: visible; }
+.logo-body, .logo-arrow, .logo-tray { transform-box: fill-box; transform-origin: center; }
+
+.brand-mark { display: grid; place-items: center; width: 24px; height: 22px; color: var(--text); }
+.brand-mark .logo-mark { width: 100%; height: 100%; }
+
+/* The arrow falls into the tray: a download in progress. Used by every loader. */
+@keyframes arrow-fall {
+  0%   { transform: translateY(-90px); opacity: 0; }
+  22%  { opacity: 1; }
+  62%  { transform: translateY(0); opacity: 1; }
+  88%  { transform: translateY(0); opacity: 1; }
+  100% { transform: translateY(0); opacity: 0; }
+}
+@keyframes tray-catch { 0%, 55% { transform: none; } 66% { transform: translateY(7px); } 80%, 100% { transform: none; } }
+.is-loader .logo-arrow, body.busy .brand-mark .logo-arrow { animation: arrow-fall 1.5s cubic-bezier(.4, 0, .3, 1) infinite; }
+.is-loader .logo-tray, body.busy .brand-mark .logo-tray { animation: tray-catch 1.5s ease-out infinite; }
+body.busy .brand-mark .logo-arrow { animation-duration: 1.9s; }
+body.busy .brand-mark .logo-tray { animation-duration: 1.9s; }
+
+/* Empty state: the same mark, resting; the arrow nods gently. */
+.empty-mark { display: inline-block; width: 64px; color: var(--text-2); }
+.empty-mark .logo-mark { width: 100%; height: auto; }
+@keyframes arrow-nod { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(14px); } }
+.empty-mark .logo-arrow { animation: arrow-nod 2.8s ease-in-out infinite; }
+.empty-mark .logo-tray, .empty-mark .logo-body { animation: none; }
+
+/* Small loader inside a button while something is being looked up */
+.btn-loader { display: inline-block; width: 18px; height: 16px; margin-right: 8px; vertical-align: -3px; color: currentColor; }
+.btn-loader .logo-mark { width: 100%; height: 100%; }
+
+/* ---------- start-up screen ---------- */
+#splash { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: var(--bg); color: var(--text); cursor: default; transition: opacity .5s var(--ease), visibility .5s; }
+#splash.out { opacity: 0; visibility: hidden; pointer-events: none; }
+#splash.gone { display: none; }
+.splash-inner { display: flex; flex-direction: column; align-items: center; gap: 26px; transform: translateY(-4%); }
+.splash-mark { width: 118px; }
+.splash-mark .logo-mark { width: 100%; height: auto; }
+.splash-word { width: 156px; }
+.splash-word .logo-word { width: 100%; height: auto; }
+@keyframes body-in { from { opacity: 0; transform: translateX(-70px) scale(.9); } to { opacity: 1; transform: none; } }
+@keyframes tray-in { from { opacity: 0; transform: scaleX(.2); } to { opacity: 1; transform: none; } }
+@keyframes arrow-drop { from { opacity: 0; transform: translateY(-130px); } 45% { opacity: 1; } to { opacity: 1; transform: none; } }
+@keyframes tray-bump { 0% { transform: none; } 40% { transform: translateY(9px) scaleX(1.04); } 100% { transform: none; } }
+@keyframes word-in { from { clip-path: inset(0 100% 0 0); opacity: .2; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
+.splash-mark .logo-body  { animation: body-in .75s var(--ease) both; }
+.splash-mark .logo-tray  { animation: tray-in .45s var(--ease) .5s both, tray-bump .4s ease-out 1.38s; }
+.splash-mark .logo-arrow { animation: arrow-drop .72s cubic-bezier(.45, 0, .7, 1) .72s both; }
+.splash-word .logo-word  { animation: word-in .75s var(--ease) .95s both; }
+
+/* ---------- micro-interactions ---------- */
+button:not(:disabled):active, .nav:active { transform: scale(.975); }
+.primary, .ghost, .nav, button { transition-property: background, color, border-color, opacity, transform, box-shadow; }
+.nav { position: relative; }
+.nav::before { content: ""; position: absolute; left: -4px; top: 9px; bottom: 9px; width: 3px; border-radius: 3px; background: var(--text); transform: scaleY(0); transition: transform .3s var(--ease); }
+.nav.active::before { transform: scaleY(1); }
+.item:nth-child(1) { animation-delay: 0s; } .item:nth-child(2) { animation-delay: .04s; } .item:nth-child(3) { animation-delay: .08s; }
+.item:nth-child(4) { animation-delay: .12s; } .item:nth-child(5) { animation-delay: .16s; } .item:nth-child(n+6) { animation-delay: .2s; }
+.item { animation-fill-mode: backwards; }
+@keyframes done-flash { 0% { box-shadow: inset 3px 0 0 var(--text); background: var(--surface-3); } 100% { box-shadow: inset 3px 0 0 transparent; background: var(--surface); } }
+.item.just-done { animation: done-flash 1.4s var(--ease); }
+.bar i { position: relative; overflow: hidden; }
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+.bar:not(.paused):not(.indeterminate) i::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--bg) 55%, transparent), transparent); animation: shimmer 1.6s ease-in-out infinite; }
+.modal-backdrop .modal { transform-origin: 50% 30%; }
+/* The logo is solid shapes: no outline from the global svg rule. */
+svg.logo-mark, svg.logo-word, .logo-mark path, .logo-word path { stroke: none; fill: currentColor; }

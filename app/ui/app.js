@@ -8,6 +8,35 @@ const appWindow = T ? T.window.getCurrentWindow() : null;
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+
+/* ---------- brand: logos, start-up screen, loaders ---------- */
+DEVIDM_BRAND.mount(); // fills every [data-logo] placeholder (title bar, splash, empty state)
+const BOOT_AT = performance.now();
+const reducedMotion = () => DEVIDM_BRAND.motion.effective() === "reduced";
+const introEnabled = () => localStorage.getItem("devidm.intro") !== "off";
+const INTRO_MS = 1800; // the logo animation takes about 1.7 s
+
+/** Fade the start-up screen out once the app is ready (and the intro has had its moment). */
+function dismissSplash() {
+  const s = $("#splash");
+  if (!s || s.classList.contains("out")) return;
+  const hold = !introEnabled() ? 0 : reducedMotion() ? 250 : Math.max(0, INTRO_MS - (performance.now() - BOOT_AT));
+  setTimeout(() => {
+    s.classList.add("out");
+    setTimeout(() => s.classList.add("gone"), 600);
+  }, hold);
+}
+$("#splash").addEventListener("click", () => { $("#splash").classList.add("out"); setTimeout(() => $("#splash").classList.add("gone"), 600); });
+if (!introEnabled()) $("#splash").classList.add("gone");
+
+/** Puts the logo loader and a label in a button while something is being looked up. */
+function busy(btn, label) {
+  btn.replaceChildren();
+  const l = document.createElement("span");
+  l.className = "btn-loader";
+  l.appendChild(DEVIDM_BRAND.mark("is-loader"));
+  btn.append(l, label);
+}
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 /* ---------- formatting ---------- */
@@ -42,6 +71,7 @@ const ICON = {
   Documents: '<svg viewBox="0 0 24 24"><path d="M7 3.5h7l4 4V20a.5.5 0 0 1-.5.5h-10A.5.5 0 0 1 7 20z"/><path d="M14 3.5V8h4M9.5 12.5h5M9.5 16h5"/></svg>',
   Programs: '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9h17M7.5 13.5l2 1.5-2 1.5M12 16.5h4"/></svg>',
   Images: '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/></svg>',
+  Models: '<svg viewBox="0 0 24 24"><path d="M12 3.5 19.5 8v8L12 20.5 4.5 16V8z"/><path d="M4.8 8.2 12 12.5l7.2-4.3M12 12.5v8"/></svg>',
   Other: '<svg viewBox="0 0 24 24"><path d="M7 3.5h7l4 4V20a.5.5 0 0 1-.5.5h-10A.5.5 0 0 1 7 20z"/><path d="M14 3.5V8h4"/></svg>',
   pause: '<svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>',
   play: '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></svg>',
@@ -51,7 +81,7 @@ const ICON = {
   trash: '<svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12"/></svg>',
   copy: '<svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></svg>',
 };
-const CATEGORIES = ["Video", "Music", "Archives", "Documents", "Programs", "Images", "Other"];
+const CATEGORIES = ["Video", "Music", "Archives", "Documents", "Programs", "Images", "Models", "Other"];
 
 /* ---------- state ---------- */
 const state = {
@@ -126,12 +156,17 @@ function rowHTML(t) {
 
 function updateRow(el, t) {
   const sig = `${t.status}|${t.category}`;
-  if (el.dataset.sig !== sig) { el.innerHTML = rowHTML(t); el.dataset.sig = sig; }
+  if (el.dataset.sig !== sig) {
+    const finishedNow = el.dataset.sig?.startsWith("downloading") && t.status === "completed";
+    el.innerHTML = rowHTML(t); el.dataset.sig = sig;
+    if (finishedNow) { el.classList.add("just-done"); setTimeout(() => el.classList.remove("just-done"), 1500); }
+  }
   $(".item-name", el).textContent = t.name;
   const sizeTxt = t.status === "completed" ? bytes(t.total) : `${bytes(t.downloaded)} of ${t.total != null ? bytes(t.total) : "unknown"}`;
   const badges = [];
   if (t.status === "failed") badges.push(`<span class="badge warn">${esc(statusText(t))}</span>`);
   else if (t.checksum_verified) badges.push(`<span class="badge solid">SHA-256 ✓</span>`);
+  if (t.media && t.status !== "failed") badges.push(`<span class="badge">Video</span>`);
   if (t.resumable === false && t.status !== "completed") badges.push(`<span class="badge" title="The server does not allow resuming">No resume</span>`);
   $(".item-meta", el).innerHTML = `${badges.join("")}<span>${esc(t.host)}</span><span class="sep">·</span><span>${esc(sizeTxt)}</span>${t.status !== "failed" ? `<span class="sep">·</span><span>${esc(statusText(t))}</span>` : ""}`;
   const bar = $(".bar", el);
@@ -184,6 +219,7 @@ function renderCounts() {
   }
   for (const n of CATEGORIES) $(`[data-cat-count="${n}"]`).textContent = all.filter((t) => t.category === n).length || "";
   const active = all.filter((t) => t.status === "downloading");
+  document.body.classList.toggle("busy", active.length > 0); // the title-bar logo's arrow keeps falling while downloads run
   const remaining = active.reduce((s, t) => s + (t.total ? t.total - t.downloaded : 0), 0);
   $("#stat-active").textContent = active.length;
   $("#stat-remaining").textContent = remaining ? `${bytes(remaining)} · ${state.totalSpeed ? duration(remaining / state.totalSpeed) : "—"}` : "—";
@@ -235,6 +271,9 @@ const DIAG = {
   checksum: ["The file didn't match its expected SHA-256", ["The file may be corrupted or tampered with. It was not marked complete. Retry, or verify the checksum you entered."]],
   size_mismatch: ["The server sent the wrong amount of data", ["Retry the download. If it repeats, the server is misreporting the file size."]],
   http: ["The server returned an error", ["Server-side (5xx) errors are usually temporary — retry later."]],
+  media: ["The video site refused or changed", ["Sites change often. Updating the video tools (New download → Video & audio options → Install video tools) fixes most extraction errors.", "Private, members-only or region-locked videos can't be downloaded without signing in, which Devidm doesn't do yet."]],
+  media_tools_missing: ["Video tools are not installed", ["Open New download, press “Video & audio options”, then “Install video tools”. Your download stays in the list and will retry."]],
+  drm: ["This video is DRM-protected", ["DRM-protected streams (for example Netflix or Disney+) are encrypted on purpose. Devidm does not bypass DRM, so this can't be downloaded."]],
 };
 
 async function openDrawer(id) {
@@ -335,7 +374,10 @@ async function act(action, id) {
     case "pause": return call("pause_task", { id });
     case "resume": return call("resume_task", { id });
     case "folder": return call("show_in_folder", { id });
-    case "copy": await navigator.clipboard.writeText(t?.url || ""); return toast("Link copied");
+    case "copy":
+      if (t?.url) await invoke("clip_suppress", { url: t.url }).catch(() => {}); // don't offer our own link back
+      await navigator.clipboard.writeText(t?.url || "");
+      return toast("Link copied");
     case "open": {
       let confirmed = false;
       if (t?.executable) {
@@ -365,11 +407,217 @@ function openAdd(prefill = {}) {
   $("#m-error").classList.add("hidden");
   pendingHeaders = prefill.headers || [];
   pendingSource = prefill.source || "manual";
+  resetMedia();
   $("#modal").classList.remove("hidden");
   setTimeout(() => (prefill.url ? $("#m-ok") : $("#m-url")).focus(), 30);
+  if (prefill.media_hint) fetchMedia(); // a video link from the clipboard prompt: go straight to quality choices
 }
 function closeAdd() { $("#modal").classList.add("hidden"); }
+
+/* ---------- video & audio options ---------- */
+let media = null; // { info, url } once a link has been inspected
+const mErr = (msg) => { const e = $("#m-error"); e.textContent = msg; e.classList.remove("hidden"); };
+
+function resetMedia() {
+  media = null; hf = null;
+  for (const id of ["#m-media", "#m-tools", "#m-hf", "#mh-choose"]) $(id).classList.add("hidden");
+  $("#m-file-opts").classList.remove("hidden");
+  $("#m-sha-field").classList.remove("hidden");
+  $("#m-ok").textContent = "Download";
+  $("#m-media-fetch").disabled = false;
+  $("#m-media-fetch").textContent = "Video & audio options";
+}
+
+async function fetchMedia() {
+  const urls = $("#m-url").value.split(/\s+/).filter(Boolean);
+  $("#m-error").classList.add("hidden");
+  if (urls.length !== 1 || !/^https?:\/\//i.test(urls[0])) return mErr("Paste one video address first.");
+  const st = await invoke("media_tools_status").catch(() => null);
+  if (!st?.yt_dlp) {
+    $("#m-tools").classList.remove("hidden");
+    $("#mt-install").classList.toggle("hidden", !st?.can_install);
+    if (st && !st.can_install) $("#mt-text").textContent = "Install yt-dlp and FFmpeg and make sure they are on your PATH.";
+    return;
+  }
+  const btn = $("#m-media-fetch");
+  btn.disabled = true; busy(btn, "Looking…");
+  try {
+    const info = await invoke("media_inspect", { url: urls[0], playlist: false });
+    if (!info.presets.length) throw new Error("No downloadable video or audio was found at this address.");
+    media = { info, url: urls[0] };
+    showMedia(info, st);
+  } catch (e) { mErr(String(e)); }
+  btn.disabled = false; btn.textContent = "Video & audio options";
+}
+
+function showMedia(info, st) {
+  hf = null; $("#m-hf").classList.add("hidden");
+  $("#m-media").classList.remove("hidden");
+  $("#m-tools").classList.add("hidden");
+  $("#m-file-opts").classList.add("hidden");
+  $("#m-sha-field").classList.add("hidden");
+  $("#mm-title").textContent = info.title;
+  $("#mm-sub").textContent = [info.uploader, info.duration_secs ? duration(info.duration_secs) : null, info.extractor].filter(Boolean).join(" · ")
+    + (st.ffmpeg ? "" : " — FFmpeg is missing, so separate video and audio can't be merged");
+  const q = $("#mm-quality");
+  q.innerHTML = "";
+  for (const p of info.presets) {
+    const o = document.createElement("option");
+    o.value = p.id;
+    o.textContent = p.label + (p.estimated_bytes ? `  (~${bytes(p.estimated_bytes)})` : "");
+    q.appendChild(o);
+  }
+  const subs = $("#mm-subs");
+  subs.innerHTML = '<option value="">None</option>';
+  for (const l of info.subtitles) { const o = document.createElement("option"); o.value = l; o.textContent = l; subs.appendChild(o); }
+  $("#mm-subs-field").classList.toggle("hidden", !info.subtitles.length);
+  $("#mm-chap-row").classList.toggle("hidden", !info.has_chapters);
+  $("#mm-list-row").classList.toggle("hidden", !info.is_playlist);
+  $("#mm-list-n").textContent = info.playlist_count ?? "?";
+  $("#m-ok").textContent = info.drm ? "Can't download (DRM)" : "Download";
+  if (info.drm) mErr("This video is DRM-protected. Devidm does not bypass DRM.");
+}
+
+function mediaSpec() {
+  const p = media.info.presets.find((x) => x.id === $("#mm-quality").value) || media.info.presets[0];
+  const lang = $("#mm-subs").value;
+  return {
+    format: p.audio_only ? "" : p.format,
+    audio_only: p.audio_only || null,
+    container: p.audio_only ? null : $("#mm-container").value || null,
+    subtitles: lang ? [lang] : [],
+    embed_subtitles: !!lang,
+    embed_metadata: $("#mm-meta").checked,
+    embed_thumbnail: $("#mm-thumb").checked,
+    embed_chapters: media.info.has_chapters && $("#mm-chap").checked,
+    playlist: media.info.is_playlist && $("#mm-list").checked,
+    sponsorblock: $("#mm-sb").checked,
+    estimated_bytes: p.estimated_bytes || null,
+  };
+}
+
+async function installMediaTools() {
+  const btn = $("#mt-install");
+  btn.disabled = true; busy(btn, "Installing…");
+  $("#mt-bar").classList.remove("hidden");
+  try {
+    await invoke("media_install_tools");
+    toast("Video tools installed");
+    $("#m-tools").classList.add("hidden");
+    await fetchMedia();
+  } catch (e) { mErr(String(e)); }
+  btn.disabled = false; btn.textContent = "Install video tools";
+  $("#mt-bar").classList.add("hidden");
+  $("#mt-step").textContent = "";
+}
+
+/* ---------- Hugging Face models ---------- */
+let hf = null; // { ins, repo } once a repository has been listed
+const HF_PAGE = /^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\/(datasets\/)?[\w.-]+\/[\w.-]+(\/(tree|blob)\/[^\s?#]*)?\/?([?#]\S*)?$/i;
+const HF_BARE = /^[\w.-]+\/[\w.-]+$/;
+
+function openHf() {
+  media = null;
+  for (const id of ["#m-media", "#m-tools"]) $(id).classList.add("hidden");
+  $("#m-hf").classList.remove("hidden");
+  $("#m-file-opts").classList.add("hidden");
+  $("#m-sha-field").classList.add("hidden");
+  const v = $("#m-url").value.trim();
+  if (HF_PAGE.test(v) || HF_BARE.test(v)) fetchHf(); else $("#mh-sub").textContent = "Paste a model page (huggingface.co/owner/name) or owner/name above, then list its files.";
+}
+
+async function fetchHf() {
+  const v = $("#m-url").value.trim();
+  $("#m-error").classList.add("hidden");
+  if (!(HF_PAGE.test(v) || HF_BARE.test(v))) return mErr("Paste a Hugging Face model address first (huggingface.co/owner/name).");
+  const btn = $("#mh-list");
+  btn.disabled = true; busy(btn, "Listing…");
+  try {
+    const token = $("#mh-token").value.trim() || null;
+    const ins = await invoke("hf_inspect", { repo: v, token });
+    hf = { ins, repo: v };
+    showHf(ins);
+  } catch (e) { hf = null; $("#mh-choose").classList.add("hidden"); mErr(String(e)); }
+  btn.disabled = false; btn.textContent = "List files";
+}
+
+function hfSelectedPaths() { return [...document.querySelectorAll("#mh-files input:checked")].map((i) => i.dataset.path); }
+function hfUpdateTotal() {
+  const sel = new Set(hfSelectedPaths());
+  const total = hf.ins.files.filter((f) => sel.has(f.path)).reduce((n, f) => n + f.size, 0);
+  $("#mh-total").textContent = `${sel.size} of ${hf.ins.files.length} files selected · ${bytes(total)}`;
+  $("#m-ok").textContent = sel.size ? `Download ${sel.size} file${sel.size > 1 ? "s" : ""}` : "Choose files";
+}
+
+function showHf(ins) {
+  $("#mh-title").textContent = ins.repo.id + (ins.repo.revision !== "main" ? ` @ ${ins.repo.revision}` : "");
+  $("#mh-sub").textContent = `${ins.files.length} files · ${bytes(ins.total_bytes)} in total`;
+  const sel = $("#mh-preset");
+  sel.innerHTML = "";
+  ins.presets.forEach((p, i) => {
+    const o = document.createElement("option");
+    o.value = i; o.textContent = `${p.label}  (${bytes(p.bytes)})`;
+    sel.appendChild(o);
+  });
+  const list = $("#mh-files");
+  list.innerHTML = "";
+  for (const f of ins.files) {
+    const row = document.createElement("label");
+    row.className = "check";
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.dataset.path = f.path;
+    cb.onchange = hfUpdateTotal;
+    const name = document.createElement("span");
+    name.className = "hf-name"; name.textContent = f.path;
+    const size = document.createElement("span");
+    size.className = "hf-size"; size.textContent = bytes(f.size) + (f.sha256 ? " ✓" : "");
+    size.title = f.sha256 ? "Verified against the published SHA-256 after download" : "No published SHA-256 for this file";
+    row.append(cb, name, size);
+    list.appendChild(row);
+  }
+  const apply = () => {
+    const paths = new Set(ins.presets[Number(sel.value)].paths);
+    for (const cb of document.querySelectorAll("#mh-files input")) cb.checked = paths.has(cb.dataset.path);
+    hfUpdateTotal();
+  };
+  sel.onchange = apply;
+  apply();
+  $("#mh-choose").classList.remove("hidden");
+}
+
+async function submitHf() {
+  const paths = hfSelectedPaths();
+  if (!paths.length) return mErr("Choose at least one file.");
+  try {
+    const r = await invoke("hf_add", { repo: hf.repo, paths, token: $("#mh-token").value.trim() || null, dir: $("#m-dir").value.trim() || null });
+    closeAdd();
+    toast(r.ids.length ? `${r.ids.length} model file${r.ids.length > 1 ? "s" : ""} added` + (r.skipped.length ? `, ${r.skipped.length} skipped` : "") : `Nothing to download: ${r.skipped[0] || "no files"}`);
+  } catch (e) { mErr(String(e)); }
+}
+
 async function submitAdd() {
+  if (hf) return submitHf();
+  if (!media && HF_PAGE.test($("#m-url").value.trim()) && $("#m-hf").classList.contains("hidden")) {
+    // A model page is not a file: offer its files instead of saving a web page.
+    openHf();
+    return;
+  }
+  if (media) {
+    if (media.info.drm) return;
+    try {
+      await invoke("add_download", { req: {
+        url: media.url,
+        dir: $("#m-dir").value.trim() || null,
+        start_paused: $("#m-paused").checked,
+        media: mediaSpec(),
+        headers: pendingHeaders,
+        source: pendingSource,
+      } });
+      closeAdd();
+      toast("Video added");
+    } catch (e) { mErr(String(e)); }
+    return;
+  }
   const urls = $("#m-url").value.split(/\s+/).map((s) => s.trim()).filter(Boolean);
   const err = $("#m-error");
   if (!urls.length) { err.textContent = "Enter an address."; err.classList.remove("hidden"); return; }
@@ -422,6 +670,7 @@ async function loadSettings() {
   $("#s-tray").checked = a.close_to_tray;
   $("#s-notify").checked = a.notify_on_complete;
   $("#s-confirm").checked = a.confirm_browser_downloads;
+  $("#s-clip").checked = a.clipboard_monitor;
   $$("#s-theme button").forEach((b) => b.classList.toggle("on", b.dataset.v === a.theme));
   $("#after-completion").value = a.after_completion;
   applyTheme(a.theme);
@@ -448,6 +697,7 @@ async function saveSettings() {
     close_to_tray: $("#s-tray").checked,
     notify_on_complete: $("#s-notify").checked,
     confirm_browser_downloads: $("#s-confirm").checked,
+    clipboard_monitor: $("#s-clip").checked,
     after_completion: $("#after-completion").value,
     schedule: { enabled: $("#s-sched").checked, start: $("#s-sched-start").value || "02:00", stop: $("#s-sched-stop").value || "" },
   };
@@ -532,6 +782,22 @@ function bind() {
     toast("Limits applied");
   };
 
+  $("#m-media-fetch").onclick = fetchMedia;
+  $("#m-hf-fetch").onclick = openHf;
+  $("#mh-list").onclick = fetchHf;
+  $("#mt-install").onclick = installMediaTools;
+  const motionUI = () => {
+    const m = DEVIDM_BRAND.motion;
+    $$("#s-motion button").forEach((b) => b.classList.toggle("on", b.dataset.v === m.setting()));
+    $("#s-motion-note").textContent = m.setting() === "system" && m.systemReduced()
+      ? "Windows has “Animation effects” turned off, so Devidm is not animating. Choose “Always animate” to see the logo animations here, or turn them on in Windows Settings › Accessibility › Visual effects."
+      : m.effective() === "reduced" ? "Movement is reduced; loaders only fade." : "";
+  };
+  $$("#s-motion button").forEach((b) => (b.onclick = () => { DEVIDM_BRAND.motion.set(b.dataset.v); motionUI(); }));
+  motionUI();
+  $("#s-intro").checked = introEnabled();
+  $("#s-intro").onchange = (e) => localStorage.setItem("devidm.intro", e.target.checked ? "on" : "off");
+  $("#m-url").addEventListener("input", () => { if (media) resetMedia(); }); // a different link needs fresh options
   $("#btn-add").onclick = () => openAdd();
   $("#m-cancel").onclick = closeAdd;
   $("#m-ok").onclick = submitAdd;
@@ -593,6 +859,7 @@ async function init() {
   render();
   drawChart();
   loadBrowser();
+  dismissSplash(); // the interface is ready; let the logo finish its moment, then reveal it
 
   await listen("devidm://event", ({ payload: ev }) => {
     switch (ev.type) {
@@ -614,6 +881,10 @@ async function init() {
     if (state.selected != null && ev.type !== "tick") refreshDrawer();
   });
   await listen("devidm://prompt-add", ({ payload }) => openAdd(payload));
+  await listen("devidm://media-tools", ({ payload: p }) => {
+    $("#mt-step").textContent = p.total ? `${p.step} · ${bytes(p.done)} of ${bytes(p.total)}` : p.step;
+    if (p.total) $("#mt-bar i").style.width = `${Math.min(100, (p.done / p.total) * 100)}%`;
+  });
 
   // Speed history + chart at a steady 2 Hz; drawer refresh while open.
   setInterval(() => {
