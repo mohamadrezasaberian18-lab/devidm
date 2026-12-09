@@ -142,6 +142,11 @@
             <div class="toggle-row"><div><b>Keep running in the tray when closed</b></div><input type="checkbox" class="switch" id="s-tray" /></div>
             <div class="toggle-row"><div><b>Notify when a download completes</b></div><input type="checkbox" class="switch" id="s-notify" /></div>
             <div class="toggle-row"><div><b>Offer to download copied links</b><p>When you copy a link to a file, ask whether to download it. The clipboard is read only when it changes, nothing is stored or sent, and copies marked private by password managers are skipped.</p></div><input type="checkbox" class="switch" id="s-clip" /></div>
+            <div class="field" id="upd"><label>Updates</label>
+              <div class="upd-row"><span id="upd-state">Version …</span><button class="ghost" id="upd-check">Check now</button><button class="primary hidden" id="upd-install">Install and restart</button></div>
+              <div class="bar hidden" id="upd-bar"><i></i></div>
+              <p class="fine" id="upd-note"></p></div>
+            <div class="toggle-row"><div><b>Check for updates automatically</b><p>Looks at Devidm’s GitHub releases when the app starts. Nothing is downloaded or installed until you click Install. Updates are signed; one that fails verification is refused.</p></div><input type="checkbox" class="switch" id="s-autoupd" /></div>
             <div class="toggle-row"><div><b>Start-up animation</b><p>Show the animated Devidm logo while the app opens. Click it to skip. Applies on the next start.</p></div><input type="checkbox" class="switch" id="s-intro" /></div>
             <div class="toggle-row"><div><b>Ask before starting browser downloads</b><p>Show the download dialog instead of starting immediately.</p></div><input type="checkbox" class="switch" id="s-confirm" /></div>
             <p class="fine" id="about">Devidm</p>

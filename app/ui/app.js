@@ -29,6 +29,44 @@ function dismissSplash() {
 $("#splash").addEventListener("click", () => { $("#splash").classList.add("out"); setTimeout(() => $("#splash").classList.add("gone"), 600); });
 if (!introEnabled()) $("#splash").classList.add("gone");
 
+/* ---------- updates ---------- */
+const autoUpdate = () => localStorage.getItem("devidm.autoupdate") !== "off";
+let updFound = null;
+async function checkUpdate(manual) {
+  const state = $("#upd-state"), note = $("#upd-note"), install = $("#upd-install"), btn = $("#upd-check");
+  btn.disabled = true; if (manual) { state.textContent = "Checking…"; note.textContent = ""; }
+  try {
+    const r = await invoke("check_update");
+    updFound = r.available ? r : null;
+    install.classList.toggle("hidden", !r.available);
+    if (r.available) {
+      state.textContent = `Version ${r.current}: update ${r.version} is available`;
+      note.textContent = (r.notes || "").slice(0, 600);
+      if (!manual) toast(`Devidm ${r.version} is available (Settings › Updates)`);
+    } else state.textContent = `Version ${r.current}: you are up to date`;
+  } catch (e) {
+    if (manual) { state.textContent = "Could not check for updates"; note.textContent = String(e); }
+  }
+  btn.disabled = false;
+}
+async function installUpdate() {
+  const bar = $("#upd-bar"), btn = $("#upd-install");
+  const active = [...state.tasks.values()].filter((t) => t.status === "downloading").length;
+  if (active && !(await T.dialog.ask(`${active} download(s) are running. They will be paused and resume after the update. Continue?`, { title: "Update Devidm", kind: "warning", okLabel: "Update", cancelLabel: "Not now" }))) return;
+  btn.disabled = true; busy(btn, "Downloading…"); bar.classList.remove("hidden");
+  await listen("devidm://update", ({ payload: p }) => { if (p.total) $("i", bar).style.width = Math.min(100, (p.downloaded / p.total) * 100) + "%"; });
+  try { await invoke("install_update"); $("#upd-note").textContent = "Installing… Devidm will restart."; }
+  catch (e) { btn.disabled = false; btn.textContent = "Install and restart"; bar.classList.add("hidden"); $("#upd-note").textContent = String(e); }
+}
+function initUpdates() {
+  $("#upd-check").onclick = () => checkUpdate(true);
+  $("#upd-install").onclick = installUpdate;
+  $("#s-autoupd").checked = autoUpdate();
+  $("#s-autoupd").onchange = (e) => localStorage.setItem("devidm.autoupdate", e.target.checked ? "on" : "off");
+  if (T?.app?.getVersion) T.app.getVersion().then((v) => { if (!updFound) $("#upd-state").textContent = "Version " + v; }).catch(() => {});
+  if (autoUpdate()) setTimeout(() => checkUpdate(false), 4000); // after start-up has settled
+}
+
 /** Puts the logo loader and a label in a button while something is being looked up. */
 function busy(btn, label) {
   btn.replaceChildren();
@@ -795,6 +833,7 @@ function bind() {
   };
   $$("#s-motion button").forEach((b) => (b.onclick = () => { DEVIDM_BRAND.motion.set(b.dataset.v); motionUI(); }));
   motionUI();
+  initUpdates();
   $("#s-intro").checked = introEnabled();
   $("#s-intro").onchange = (e) => localStorage.setItem("devidm.intro", e.target.checked ? "on" : "off");
   $("#m-url").addEventListener("input", () => { if (media) resetMedia(); }); // a different link needs fresh options

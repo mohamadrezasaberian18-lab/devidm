@@ -2,6 +2,7 @@ mod appsettings;
 mod browser;
 mod clipboard;
 mod ipc;
+mod updates;
 
 use appsettings::AppSettings;
 use devidm_engine::{AddRequest, Event, Manager, Settings, TaskDetail, TaskStatus, TaskView};
@@ -456,6 +457,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::UpdateState::default())
         .setup(|app| {
             // DEVIDM_DATA_DIR keeps tests and portable setups away from the normal data folder.
             let data_dir = match std::env::var_os("DEVIDM_DATA_DIR") {
@@ -614,6 +617,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            updates::install_update,
+            #[cfg(debug_assertions)]
+            updates::verify_update_only,
             list_tasks,
             task_detail,
             add_download,

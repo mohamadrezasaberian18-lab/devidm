@@ -28,7 +28,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "publisher": "Devidm",
     "shortDescription": "Devidm download manager",
     "longDescription": "Devidm — fast, reliable, segmented internet download manager.",
@@ -40,7 +42,10 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/devidm-nmh", "binaries/devidm-cli"],
+    "externalBin": [
+      "binaries/devidm-nmh",
+      "binaries/devidm-cli"
+    ],
     "resources": {
       "../../extension/": "extension/"
     },
@@ -50,6 +55,18 @@
         "displayLanguageSelector": false,
         "headerImage": "installer/header.bmp",
         "sidebarImage": "installer/sidebar.bmp"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE1NEMwRUJDQ0Y1OEEyNkEKUldScW9salB2QTVNcGU4ekdPbXV2WUlzR2xvSjI0UjU3eEd6NUVlY3puWlJzMkhzNnVUMFdkRCsK",
+      "endpoints": [
+        "https://github.com/mohamadrezasaberian18-lab/devidm/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

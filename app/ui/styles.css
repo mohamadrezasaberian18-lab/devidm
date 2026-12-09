@@ -307,3 +307,6 @@ button:not(:disabled):active, .nav:active { transform: scale(.975); }
 .modal-backdrop .modal { transform-origin: 50% 30%; }
 /* The logo is solid shapes: no outline from the global svg rule. */
 svg.logo-mark, svg.logo-word, .logo-mark path, .logo-word path { stroke: none; fill: currentColor; }
+.upd-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.upd-row #upd-state { flex: 1; min-width: 180px; color: var(--text-2); }
+#upd .bar { margin-top: 10px; }
