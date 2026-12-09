@@ -1,5 +1,6 @@
 mod appsettings;
 mod browser;
+mod clipboard;
 mod ipc;
 
 use appsettings::AppSettings;
@@ -18,6 +19,7 @@ struct AppState {
     data_dir: PathBuf,
     app_settings: Mutex<AppSettings>,
     quitting: std::sync::atomic::AtomicBool,
+    clip: clipboard::ClipState,
 }
 
 type Res<T> = Result<T, String>;
@@ -114,6 +116,102 @@ async fn set_after_completion(s: State<'_, AppState>, action: String) -> Res<()>
     let mut a = s.app_settings.lock().unwrap();
     a.after_completion = action;
     a.save(&s.data_dir).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct MediaToolsStatus {
+    yt_dlp: bool,
+    ffmpeg: bool,
+    js_runtime: Option<String>,
+    can_install: bool,
+}
+
+#[tauri::command]
+fn media_tools_status(s: State<'_, AppState>) -> MediaToolsStatus {
+    let t = s.manager.media_tools();
+    MediaToolsStatus {
+        yt_dlp: t.yt_dlp.is_some(),
+        ffmpeg: t.ffmpeg.is_some() && t.ffprobe.is_some(),
+        js_runtime: t.js_runtime.map(|(n, _)| n),
+        can_install: cfg!(windows),
+    }
+}
+
+/// Ask yt-dlp what a link offers. Nothing is downloaded.
+#[tauri::command]
+async fn media_inspect(s: State<'_, AppState>, url: String, playlist: bool) -> Res<devidm_engine::media::MediaInfo> {
+    s.manager.media_inspect(&url, playlist).await.map_err(|e| e.to_string())
+}
+
+/// List a Hugging Face repository's files and the choices it offers. The token is optional, used
+/// for this request only, and sent only to huggingface.co.
+#[tauri::command]
+async fn hf_inspect(s: State<'_, AppState>, repo: String, token: Option<String>) -> Res<devidm_engine::hf::Inspection> {
+    s.manager.hf_inspect(&repo, token.as_deref()).await.map_err(|e| e.to_string())
+}
+
+/// Queue the chosen files of a Hugging Face repository.
+#[tauri::command]
+async fn hf_add(s: State<'_, AppState>, repo: String, paths: Vec<String>, token: Option<String>, dir: Option<String>) -> Res<devidm_engine::hf::Added> {
+    let dir = dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    s.manager.hf_add(&repo, &paths, token.as_deref(), dir).await.map_err(|e| e.to_string())
+}
+
+/// Download/update yt-dlp and FFmpeg into Devidm's data folder (checksum-verified).
+#[tauri::command]
+async fn media_install_tools(app: AppHandle, s: State<'_, AppState>) -> Res<()> {
+    let settings = s.manager.settings();
+    let client = devidm_engine::build_client(&devidm_engine::ClientOptions {
+        user_agent: settings.user_agent,
+        proxy: settings.proxy,
+        ipv4_only: settings.ipv4_only,
+        ..Default::default()
+    })
+    .map_err(|e| e.to_string())?;
+    let handle = app.clone();
+    let progress: devidm_engine::mediatools::ProgressFn = std::sync::Arc::new(move |step, done, total| {
+        let _ = handle.emit("devidm://media-tools", serde_json::json!({ "step": step, "done": done, "total": total }));
+    });
+    devidm_engine::mediatools::install(&client, s.manager.data_dir(), progress)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The link the clipboard prompt is currently offering, if any.
+#[tauri::command]
+fn clip_pending(s: State<'_, AppState>) -> Option<clipboard::Hit> {
+    s.clip.pending.lock().unwrap().clone()
+}
+
+/// The UI is about to put this link on the clipboard itself ("Copy link"); never offer it back.
+#[tauri::command]
+fn clip_suppress(s: State<'_, AppState>, url: String) {
+    s.clip.first_sighting(&url);
+}
+
+/// Answer the clipboard prompt: "now" starts the download, "queue" adds it paused (starts on
+/// Resume all or at the schedule), anything else dismisses it.
+#[tauri::command]
+async fn clip_action(app: AppHandle, s: State<'_, AppState>, action: String) -> Res<()> {
+    let hit = s.clip.pending.lock().unwrap().take();
+    if let Some(w) = app.get_webview_window("clip") {
+        let _ = w.destroy();
+    }
+    let Some(hit) = hit else { return Ok(()) };
+    if action == "options" {
+        // Video links: open the Add dialog with the quality choices already being fetched.
+        show_main(&app);
+        let _ = app.emit_to("main", "devidm://prompt-add", serde_json::json!({ "url": hit.url, "media_hint": true, "source": "clipboard" }));
+        return Ok(());
+    }
+    if !matches!(action.as_str(), "now" | "queue") || hit.kind != clipboard::Kind::File || s.manager.find_duplicate(&hit.url).is_some() {
+        return Ok(());
+    }
+    s.manager
+        .add(AddRequest { url: hit.url, source: Some("clipboard".into()), start_paused: action == "queue", ..Default::default() })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn task_path(s: &AppState, id: u64) -> Res<(PathBuf, TaskView)> {
@@ -359,7 +457,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            // DEVIDM_DATA_DIR keeps tests and portable setups away from the normal data folder.
+            let data_dir = match std::env::var_os("DEVIDM_DATA_DIR") {
+                Some(d) if !d.is_empty() => PathBuf::from(d),
+                _ => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&data_dir)?;
             let manager = tauri::async_runtime::block_on(async { Manager::open(&data_dir) })
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
@@ -370,7 +472,9 @@ pub fn run() {
                 data_dir: data_dir.clone(),
                 app_settings: Mutex::new(app_settings),
                 quitting: false.into(),
+                clip: clipboard::ClipState::new(),
             });
+            clipboard::spawn(app.handle().clone());
 
             // Forward engine events to the UI and the shell (taskbar, tray, notifications).
             {
@@ -394,15 +498,32 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(ipc::serve(token, move |req| {
+                    let handle = handle.clone();
+                    async move {
                     let state = handle.state::<AppState>();
                     match req.cmd.as_str() {
                         "ping" => ipc::IpcResponse::ok(None),
+                        // Control channel for the CLI and the MCP server. The browser's native host
+                        // never forwards this command, so the extension cannot reach it.
+                        "ctl" => {
+                            let manager = state.manager.clone();
+                            let op = req.op.clone().unwrap_or_default();
+                            let args = req.args.clone().unwrap_or(serde_json::Value::Null);
+                            match devidm_engine::control::handle(&manager, &op, &args).await {
+                                Ok(v) => ipc::IpcResponse::data(v),
+                                Err(e) => ipc::IpcResponse::err(e),
+                            }
+                        }
                         "show" => {
                             show_main(&handle);
                             ipc::IpcResponse::ok(None)
                         }
                         "add" => {
                             let Some(url) = req.url.clone() else { return ipc::IpcResponse::err("missing url") };
+                            // The same link is already waiting, running or paused: don't add a twin.
+                            if let Some(existing) = state.manager.find_duplicate(&url) {
+                                return ipc::IpcResponse::ok(Some(existing.id));
+                            }
                             let mut headers = Vec::new();
                             if let Some(r) = req.referrer.filter(|r| r.starts_with("http")) {
                                 headers.push(("Referer".to_string(), r));
@@ -434,6 +555,7 @@ pub fn run() {
                             }
                         }
                         _ => ipc::IpcResponse::err("unknown command"),
+                    }
                     }
                 }));
             }
@@ -472,6 +594,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                // Only the main window hides to the tray / quits; helper windows (the clipboard
+                // prompt) close normally.
+                if window.label() != "main" {
+                    return;
+                }
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
                 if state.quitting.load(std::sync::atomic::Ordering::Relaxed) {
@@ -497,6 +624,14 @@ pub fn run() {
             remove_task,
             clear_completed,
             refresh_url,
+            clip_pending,
+            clip_action,
+            clip_suppress,
+            media_tools_status,
+            media_inspect,
+            media_install_tools,
+            hf_inspect,
+            hf_add,
             set_task_limits,
             get_settings,
             save_settings,
@@ -509,8 +644,34 @@ pub fn run() {
             open_extension_folder,
             app_version
         ])
-        .run(tauri::generate_context!())
+        .run(context())
         .expect("error while running Devidm");
+}
+
+/// App context. In debug builds only, DEVIDM_DEBUG_PORT opens WebView2's remote-debugging port so
+/// UI tests can drive the real window. Release builds never contain this code path.
+fn context() -> tauri::Context {
+    #[allow(unused_mut)]
+    let mut ctx = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    if let Some(args) = debug_browser_args() {
+        for w in ctx.config_mut().app.windows.iter_mut() {
+            w.additional_browser_args = Some(args.clone());
+        }
+    }
+    ctx
+}
+
+/// Browser arguments for UI tests (debug builds only). Every window that shares the WebView2
+/// profile must use the same arguments, so helper windows read this too.
+pub(crate) fn debug_browser_args() -> Option<String> {
+    #[cfg(debug_assertions)]
+    {
+        let port = std::env::var("DEVIDM_DEBUG_PORT").ok().filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))?;
+        return Some(format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"));
+    }
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 fn quit_app(app: &AppHandle) {

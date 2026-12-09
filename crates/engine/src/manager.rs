@@ -3,8 +3,10 @@
 use crate::category::category_for;
 use crate::error::EngineError;
 use crate::fsutil::{atomic_write, sanitize_filename};
+use crate::hf;
 use crate::job::{self, JobConfig, JobShared, Phase, Segment};
 use crate::limiter::RateLimiter;
+use crate::media::{self, MediaSpec, Tools};
 use crate::probe::{parse_url, ProbeInfo};
 use crate::{build_client, ClientOptions};
 use serde::{Deserialize, Serialize};
@@ -110,11 +112,16 @@ pub struct TaskRecord {
     pub resumable: Option<bool>,
     #[serde(default)]
     pub source: Option<String>,
+    /// Present for video/audio downloads handled by yt-dlp. Absent in older history files.
+    #[serde(default)]
+    pub media: Option<MediaSpec>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AddRequest {
+    /// Download as media (yt-dlp) instead of a plain file.
+    pub media: Option<MediaSpec>,
     pub url: String,
     pub dir: Option<PathBuf>,
     pub file_name: Option<String>,
@@ -152,6 +159,8 @@ pub struct TaskView {
     pub checksum_verified: bool,
     pub resumable: Option<bool>,
     pub executable: bool,
+    /// A video/audio download handled by yt-dlp.
+    pub media: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -292,13 +301,20 @@ impl Manager {
 
     pub fn add(&self, req: AddRequest) -> crate::Result<u64> {
         let url = parse_url(&req.url)?;
+        if let Some(m) = &req.media {
+            m.validate().map_err(EngineError::Media)?;
+        }
         let settings = self.settings();
         let guess = req
             .file_name
             .clone()
             .or_else(|| crate::probe::filename_from_url(&url))
             .unwrap_or_default();
-        let category = category_for(&guess).to_string();
+        let category = match &req.media {
+            Some(m) if m.audio_only.is_some() => "Music".to_string(),
+            Some(_) => "Video".to_string(),
+            None => category_for(&guess).to_string(),
+        };
         let dir = req.dir.clone().unwrap_or_else(|| {
             if settings.organize_by_category {
                 settings.download_dir.join(&category)
@@ -332,6 +348,7 @@ impl Manager {
                 speed_limit_kbps: None,
                 resumable: None,
                 source: req.source,
+                media: req.media,
             };
             st.tasks.insert(
                 id,
@@ -352,6 +369,20 @@ impl Manager {
         self.persist();
         self.pump();
         Ok(id)
+    }
+
+    /// An unfinished download of the same address (queued, running or paused), if any.
+    /// Fragments (`#…`) are ignored; everything else must match. Completed and failed
+    /// downloads are not duplicates: downloading a file again, or retrying, is legitimate.
+    pub fn find_duplicate(&self, url: &str) -> Option<TaskView> {
+        let key = normalize_url(url)?;
+        let st = self.inner.state.lock().unwrap();
+        st.tasks
+            .values()
+            .rev()
+            .filter(|e| matches!(e.rec.status, TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Paused))
+            .find(|e| normalize_url(&e.rec.url).as_deref() == Some(key.as_str()))
+            .map(view)
     }
 
     pub fn list(&self) -> Vec<TaskView> {
@@ -453,6 +484,14 @@ impl Manager {
             if let Some(c) = &e.cancel {
                 c.cancel();
             }
+            if e.rec.media.is_some() && e.rec.status != TaskStatus::Completed {
+                // Partial media files live in a per-task folder; removing the task removes them.
+                let temp = e.rec.dir.join(format!(".devidm-media-{}", e.rec.id));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let _ = tokio::fs::remove_dir_all(&temp).await;
+                });
+            }
             if let Some(p) = e.rec.path.clone() {
                 let completed = e.rec.status == TaskStatus::Completed;
                 tokio::spawn(async move {
@@ -510,6 +549,7 @@ impl Manager {
     fn pump(&self) {
         let settings = self.settings();
         let mut to_start = Vec::new();
+        let mut media_start = Vec::new();
         {
             let mut st = self.inner.state.lock().unwrap();
             let running = st.tasks.values().filter(|e| e.cancel.is_some()).count();
@@ -526,6 +566,13 @@ impl Manager {
                 if let Some(t) = e.rec.total {
                     e.shared.total.store(t, Ordering::Relaxed);
                 }
+                if let Some(spec) = e.rec.media.clone() {
+                    let limit = [settings.speed_limit_kbps, e.rec.speed_limit_kbps.unwrap_or(0)].into_iter().filter(|v| *v > 0).min().unwrap_or(0);
+                    let temp = e.rec.dir.join(format!(".devidm-media-{}", e.rec.id));
+                    media_start.push((e.rec.id, spec, e.rec.url.clone(), e.rec.dir.clone(), temp, limit, e.rec.headers.clone(), e.shared.clone(), token));
+                    let _ = self.inner.events.send(Event::Changed { task: view(e) });
+                    continue;
+                }
                 let cfg = JobConfig {
                     url: e.rec.url.clone(),
                     dir: e.rec.dir.clone(),
@@ -541,10 +588,18 @@ impl Manager {
                 to_start.push((e.rec.id, cfg, e.shared.clone(), e.rec.path.clone(), token, e.limiter.clone()));
                 let _ = self.inner.events.send(Event::Changed { task: view(e) });
             }
-            if !to_start.is_empty() {
+            if !to_start.is_empty() || !media_start.is_empty() {
                 st.dirty = true;
                 st.was_busy = true;
             }
+        }
+        for (id, spec, url, dir, temp, limit, headers, shared, token) in media_start {
+            let m = self.clone();
+            let tools = Tools::locate(&self.inner.data_dir);
+            tokio::spawn(async move {
+                let res = media::run(&tools, &url, &spec, &dir, &temp, limit, &headers, shared.clone(), token).await;
+                m.finish(id, &shared, res);
+            });
         }
         for (id, cfg, shared, resume, token, limiter) in to_start {
             let m = self.clone();
@@ -578,7 +633,11 @@ impl Manager {
                     e.rec.completed_at = Some(now());
                     e.rec.file_name = e.rec.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
                     if let Some(n) = &e.rec.file_name {
-                        e.rec.category = category_for(n).to_string();
+                        // Media keeps its Video/Music category (a playlist's "name" is a folder).
+                        let guessed = category_for(n);
+                        if e.rec.media.is_none() || guessed != "Other" {
+                            e.rec.category = guessed.to_string();
+                        }
                     }
                     Event::Completed { task: view(e) }
                 }
@@ -683,6 +742,68 @@ impl Manager {
     pub fn data_dir(&self) -> &Path {
         &self.inner.data_dir
     }
+
+    /// Where yt-dlp / FFmpeg were found right now (checked fresh, so an install is seen at once).
+    pub fn media_tools(&self) -> Tools {
+        Tools::locate(&self.inner.data_dir)
+    }
+
+    /// Ask yt-dlp what a link offers, without downloading it.
+    pub async fn media_inspect(&self, url: &str, playlist: bool) -> crate::Result<media::MediaInfo> {
+        let url = parse_url(url)?;
+        media::inspect(&self.media_tools(), url.as_str(), playlist).await
+    }
+
+    /// List a Hugging Face repository and the choices it offers (nothing is downloaded).
+    pub async fn hf_inspect(&self, repo: &str, token: Option<&str>) -> crate::Result<hf::Inspection> {
+        let repo = hf::parse_repo(repo)?;
+        let client = self.inner.client.read().unwrap().clone();
+        hf::inspect(&client, &hf::endpoint(), &repo, token).await
+    }
+
+    /// Queue the chosen files of a Hugging Face repository as ordinary downloads, saved under
+    /// `<dir or Downloads\Models>\owner__name\…`. Files already present with the right size, and
+    /// files already queued, are skipped and reported rather than downloaded twice.
+    pub async fn hf_add(&self, repo: &str, paths: &[String], token: Option<&str>, dir: Option<PathBuf>) -> crate::Result<hf::Added> {
+        let repo = hf::parse_repo(repo)?;
+        let ins = self.hf_inspect(&repo.id_with_revision(), token).await?;
+        let endpoint = hf::endpoint();
+        let base = dir.unwrap_or_else(|| self.settings().download_dir.join("Models")).join(repo.folder_name());
+        let headers = hf::auth_headers(token);
+        let mut added = hf::Added::default();
+        for p in paths {
+            let Some(f) = ins.files.iter().find(|f| &f.path == p) else {
+                return Err(EngineError::Hf(format!("'{p}' is not a file in this repository.")));
+            };
+            let mut target = base.clone();
+            let mut parts: Vec<&str> = f.path.split('/').collect();
+            let name = parts.pop().unwrap_or_default().to_string();
+            for d in parts {
+                target.push(d);
+            }
+            if std::fs::metadata(target.join(&name)).is_ok_and(|m| m.is_file() && m.len() == f.size) {
+                added.skipped.push(format!("{} (already downloaded)", f.path));
+                continue;
+            }
+            let url = hf::file_url(&endpoint, &repo, &f.path);
+            if self.find_duplicate(&url).is_some() {
+                added.skipped.push(format!("{} (already in the queue)", f.path));
+                continue;
+            }
+            let id = self.add(AddRequest {
+                url,
+                dir: Some(target),
+                file_name: Some(name),
+                headers: headers.clone(),
+                expected_sha256: f.sha256.clone(),
+                source: Some("huggingface".into()),
+                ..Default::default()
+            })?;
+            added.ids.push(id);
+            added.bytes += f.size;
+        }
+        Ok(added)
+    }
 }
 
 fn store_bytes(st: &State) -> Vec<u8> {
@@ -713,6 +834,7 @@ fn view(e: &Entry) -> TaskView {
         url: r.url.clone(),
         host: url::Url::parse(&r.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
         executable: crate::fsutil::is_executable_name(&name),
+        media: r.media.is_some(),
         name,
         path: r.path.clone(),
         dir: r.dir.clone(),
@@ -732,5 +854,25 @@ fn view(e: &Entry) -> TaskView {
         sha256: r.sha256.clone(),
         checksum_verified: r.checksum_verified,
         resumable: r.resumable.or_else(|| e.shared.info.lock().unwrap().as_ref().map(|i| i.accepts_ranges)),
+    }
+}
+
+/// Canonical form used to compare addresses: parsed, lower-cased host, no fragment.
+fn normalize_url(raw: &str) -> Option<String> {
+    let mut u = parse_url(raw.trim()).ok()?;
+    u.set_fragment(None);
+    Some(u.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_url;
+
+    #[test]
+    fn normalizes_for_duplicate_matching() {
+        assert_eq!(normalize_url("https://Example.com/a.zip#top"), normalize_url("https://example.com/a.zip"));
+        assert_ne!(normalize_url("https://example.com/a.zip?x=1"), normalize_url("https://example.com/a.zip?x=2"));
+        assert_eq!(normalize_url("not a url"), None);
+        assert_eq!(normalize_url("ftp://example.com/a.zip"), None);
     }
 }

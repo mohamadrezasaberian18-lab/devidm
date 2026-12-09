@@ -4,7 +4,7 @@
 use crate::error::{EngineError, Result};
 use crate::fsutil::{self, meta_path_for, part_path_for, sanitize_filename, unique_path, write_all_at};
 use crate::limiter::RateLimiter;
-use crate::probe::{self, base_headers, parse_content_range_start, parse_content_range_total, ProbeInfo};
+use crate::probe::{self, parse_content_range_start, parse_content_range_total, ProbeInfo};
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ impl JobShared {
             _ => Phase::Idle,
         }
     }
-    fn set_phase(&self, p: Phase) {
+    pub(crate) fn set_phase(&self, p: Phase) {
         self.phase.store(p as u8, Ordering::Relaxed);
     }
     pub fn total(&self) -> Option<u64> {
@@ -314,7 +314,7 @@ pub async fn run(
     let ctx = Arc::new(Ctx {
         client: client.clone(),
         url: info.final_url.clone(),
-        headers: base_headers(&cfg.headers),
+        headers: probe::headers_for_final(&url, &info.final_url, &cfg.headers),
         file: file.clone(),
         shared: shared.clone(),
         cancel: job_cancel.clone(),

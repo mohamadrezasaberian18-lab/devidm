@@ -1,6 +1,10 @@
 //! `devidm get <url> [-c N] [-o DIR] [-n NAME] [--sha256 HEX] [--limit KIB] [--hash]`
 //! Ctrl+C pauses (checkpoint kept); running the same command again with `--resume PATH` continues.
 
+mod app;
+mod client;
+mod mcp;
+
 use devidm_engine::{build_client, job, ClientOptions, JobConfig, JobShared, RateLimiter};
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,10 +15,29 @@ use tokio_util::sync::CancellationToken;
 
 fn usage() -> ! {
     eprintln!(
-        "Devidm {}\n\nUSAGE:\n  devidm get <URL> [options]\n\nOPTIONS:\n  -c, --connections N   maximum parallel connections; more are added only while they raise the speed (default 16)\n  -o, --dir DIR         output folder (default .)\n  -n, --name NAME       output file name\n      --sha256 HEX      verify against an expected SHA-256\n      --hash            compute and print SHA-256\n      --limit KIB       speed limit in KiB/s\n      --resume PATH     continue an interrupted download saved at PATH\n  -H, --header 'K: V'   extra request header (repeatable)",
-        env!("CARGO_PKG_VERSION")
+        "Devidm {}\n\nSTANDALONE DOWNLOAD (does not need the app):\n  devidm get <URL> [options]\n\nOPTIONS:\n  -c, --connections N   maximum parallel connections; more are added only while they raise the speed (default 16)\n  -o, --dir DIR         output folder (default .)\n  -n, --name NAME       output file name\n      --sha256 HEX      verify against an expected SHA-256\n      --hash            compute and print SHA-256\n      --limit KIB       speed limit in KiB/s\n      --resume PATH     continue an interrupted download saved at PATH\n  -H, --header 'K: V'   extra request header (repeatable)\n\n{}",
+        env!("CARGO_PKG_VERSION"),
+        app::USAGE
     );
     std::process::exit(2)
+}
+
+#[tokio::main]
+async fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => usage(),
+        Some("-V" | "--version") => println!("devidm {}", env!("CARGO_PKG_VERSION")),
+        Some("get") => cmd_get(argv.into_iter().skip(1)).await,
+        Some("mcp") => mcp::serve_stdio(),
+        Some(_) => match tokio::task::spawn_blocking(move || app::run(&argv)).await.unwrap_or_else(|e| Err(e.to_string())) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+    }
 }
 
 fn human(b: f64) -> String {
@@ -28,12 +51,7 @@ fn human(b: f64) -> String {
     format!("{v:.1} {}", U[i])
 }
 
-#[tokio::main]
-async fn main() {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("get") {
-        usage();
-    }
+async fn cmd_get(mut args: impl Iterator<Item = String>) {
     let mut url = None;
     let mut cfg = JobConfig::new("", ".");
     let mut limit = 0u64;

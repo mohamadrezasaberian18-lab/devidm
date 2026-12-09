@@ -28,6 +28,14 @@ pub enum EngineError {
     Stalled(u64),
     #[error("cancelled")]
     Cancelled,
+    #[error("{0}")]
+    Media(String),
+    #[error("the video tools (yt-dlp) are not installed yet")]
+    MediaToolsMissing,
+    #[error("this video is DRM-protected; Devidm does not bypass DRM")]
+    Drm,
+    #[error("{0}")]
+    Hf(String),
 }
 
 impl EngineError {
@@ -68,6 +76,10 @@ impl EngineError {
             EngineError::Stalled(_) => "stalled",
             EngineError::Throttled(_) => "throttled",
             EngineError::Cancelled => "cancelled",
+            EngineError::Media(_) => "media",
+            EngineError::MediaToolsMissing => "media_tools_missing",
+            EngineError::Drm => "drm",
+            EngineError::Hf(_) => "huggingface",
         }
     }
 }

@@ -3,12 +3,12 @@ resolver = "2"
 members = ["crates/engine", "crates/cli", "crates/nmh", "app/src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Proprietary"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "time", "sync", "process"] }
 tokio-util = "0.7"
 # native-tls -> SChannel on Windows: OS certificate store, no OpenSSL. HTTP/2 negotiated via ALPN.
 # No gzip/brotli features on purpose: a download manager must receive the exact bytes on disk.

@@ -56,7 +56,19 @@ function browserName() {
   return "chrome";
 }
 
+// Browsers sometimes fire several events for one click (redirects, re-created downloads).
+// A link handed over in the last few seconds is not sent again.
+const recentHandOffs = new Map();
+function seenRecently(url) {
+  const now = Date.now();
+  for (const [u, t] of recentHandOffs) if (now - t > 5000) recentHandOffs.delete(u);
+  if (recentHandOffs.has(url)) return true;
+  recentHandOffs.set(url, now);
+  return false;
+}
+
 async function handOff({ url, filename, referrer }) {
+  if (seenRecently(url)) return { ok: true, duplicate: true };
   const r = await send({
     cmd: "add",
     url,

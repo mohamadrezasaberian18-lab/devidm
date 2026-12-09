@@ -12,6 +12,8 @@ pub struct AppSettings {
     pub notify_on_complete: bool,
     /// Show the add dialog for downloads handed over by the browser instead of starting at once.
     pub confirm_browser_downloads: bool,
+    /// Offer to download links copied to the clipboard (the clipboard is never read when off).
+    pub clipboard_monitor: bool,
     /// One-shot action when the queue empties: "none" | "notify" | "sleep" | "hibernate" | "shutdown".
     pub after_completion: String,
     pub schedule: Schedule,
@@ -40,6 +42,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             notify_on_complete: true,
             confirm_browser_downloads: false,
+            clipboard_monitor: true,
             after_completion: "none".into(),
             schedule: Schedule::default(),
         }

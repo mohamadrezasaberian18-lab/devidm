@@ -28,3 +28,7 @@ tokio = { workspace = true }
 getrandom = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 hex = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

@@ -51,6 +51,27 @@ pub(crate) fn base_headers(extra: &[(String, String)]) -> HeaderMap {
     h
 }
 
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase) && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Request headers for downloading from `final_url`, which a redirect may have moved to another
+/// host (a CDN). Credentials the user supplied for the address they chose (`Authorization`,
+/// `Cookie`, `Proxy-Authorization`) are dropped when the origin changed, exactly as browsers and
+/// the HTTP client do for redirects, so a token never reaches a host it was not given for.
+pub(crate) fn headers_for_final(original: &Url, final_url: &str, extra: &[(String, String)]) -> HeaderMap {
+    let moved = Url::parse(final_url).map(|f| !same_origin(original, &f)).unwrap_or(true);
+    if !moved {
+        return base_headers(extra);
+    }
+    let kept: Vec<(String, String)> = extra
+        .iter()
+        .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "authorization" | "cookie" | "proxy-authorization"))
+        .cloned()
+        .collect();
+    base_headers(&kept)
+}
+
 pub async fn probe(client: &Client, url: &Url, extra: &[(String, String)]) -> Result<ProbeInfo> {
     let resp = client
         .get(url.clone())
@@ -206,6 +227,28 @@ fn add_extension_from_mime(name: String, mime: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_stay_with_the_origin_they_were_given_for() {
+        let orig = Url::parse("https://huggingface.co/o/n/resolve/main/m.bin").unwrap();
+        let extra = vec![
+            ("Authorization".to_string(), "Bearer t".to_string()),
+            ("COOKIE".to_string(), "a=b".to_string()),
+            ("Proxy-Authorization".to_string(), "x".to_string()),
+            ("Referer".to_string(), "https://huggingface.co/".to_string()),
+        ];
+        let has = |h: &HeaderMap, n: &str| h.contains_key(n);
+        // Same origin: everything is sent.
+        let h = headers_for_final(&orig, "https://huggingface.co/other/path", &extra);
+        assert!(has(&h, "authorization") && has(&h, "cookie") && has(&h, "referer"));
+        // Different host, different port, or a downgrade to http: credentials dropped, the rest kept.
+        for moved in ["https://cdn.example.net/x", "https://huggingface.co:8443/x", "http://huggingface.co/x", "https://huggingface.co.evil.net/x", "not a url"] {
+            let h = headers_for_final(&orig, moved, &extra);
+            assert!(!has(&h, "authorization") && !has(&h, "cookie") && !has(&h, "proxy-authorization"), "{moved}");
+            assert!(has(&h, "referer"), "ordinary headers are kept: {moved}");
+            assert_eq!(h.get("accept-encoding").unwrap(), "identity");
+        }
+    }
 
     #[test]
     fn content_range() {

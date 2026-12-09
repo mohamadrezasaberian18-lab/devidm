@@ -32,6 +32,11 @@ pub struct IpcRequest {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub browser: Option<String>,
+    /// For `cmd: "ctl"`: the control operation and its arguments (see `devidm_engine::control`).
+    #[serde(default)]
+    pub op: Option<String>,
+    #[serde(default)]
+    pub args: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,15 +46,20 @@ pub struct IpcResponse {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
     pub version: &'static str,
 }
 
 impl IpcResponse {
     pub fn ok(id: Option<u64>) -> Self {
-        Self { ok: true, error: None, id, version: env!("CARGO_PKG_VERSION") }
+        Self { ok: true, error: None, id, data: None, version: env!("CARGO_PKG_VERSION") }
+    }
+    pub fn data(v: serde_json::Value) -> Self {
+        Self { ok: true, error: None, id: None, data: Some(v), version: env!("CARGO_PKG_VERSION") }
     }
     pub fn err(e: impl Into<String>) -> Self {
-        Self { ok: false, error: Some(e.into()), id: None, version: env!("CARGO_PKG_VERSION") }
+        Self { ok: false, error: Some(e.into()), id: None, data: None, version: env!("CARGO_PKG_VERSION") }
     }
 }
 
@@ -66,9 +76,10 @@ pub fn touch_contact() {
 }
 
 #[cfg(windows)]
-pub async fn serve<F>(token: String, handler: F)
+pub async fn serve<F, Fut>(token: String, handler: F)
 where
-    F: Fn(IpcRequest) -> IpcResponse + Send + Sync + Clone + 'static,
+    F: Fn(IpcRequest) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = IpcResponse> + Send + 'static,
 {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -102,7 +113,7 @@ where
             let resp = match serde_json::from_str::<IpcRequest>(&line) {
                 Ok(req) if constant_time_eq(req.token.as_bytes(), token.as_bytes()) => {
                     touch_contact();
-                    handler(req)
+                    handler(req).await
                 }
                 Ok(_) => IpcResponse::err("unauthorized"),
                 Err(e) => IpcResponse::err(format!("bad request: {e}")),
@@ -116,9 +127,10 @@ where
 }
 
 #[cfg(not(windows))]
-pub async fn serve<F>(_token: String, _handler: F)
+pub async fn serve<F, Fut>(_token: String, _handler: F)
 where
-    F: Fn(IpcRequest) -> IpcResponse + Send + Sync + Clone + 'static,
+    F: Fn(IpcRequest) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = IpcResponse> + Send + 'static,
 {
     // TODO(macOS/Linux): Unix domain socket in $XDG_RUNTIME_DIR with 0600 permissions.
 }
