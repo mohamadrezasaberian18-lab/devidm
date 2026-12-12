@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "devidm-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "devidm-engine",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "devidm-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "devidm-engine",
  "serde_json",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "devidm-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "devidm-nmh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
