@@ -158,9 +158,23 @@ async fn hf_add(s: State<'_, AppState>, repo: String, paths: Vec<String>, token:
     s.manager.hf_add(&repo, &paths, token.as_deref(), dir).await.map_err(|e| e.to_string())
 }
 
-/// Download/update yt-dlp and FFmpeg into Devidm's data folder (checksum-verified).
+/// One tool install at a time: two would write the same files.
+static TOOLS_INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct InstallGuard;
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        TOOLS_INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Download/update yt-dlp, FFmpeg and Deno into Devidm's data folder (checksum-verified).
 #[tauri::command]
 async fn media_install_tools(app: AppHandle, s: State<'_, AppState>) -> Res<()> {
+    if TOOLS_INSTALLING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("The video tools are already being installed.".into());
+    }
+    let _guard = InstallGuard;
     let settings = s.manager.settings();
     let client = devidm_engine::build_client(&devidm_engine::ClientOptions {
         user_agent: settings.user_agent,

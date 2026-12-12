@@ -137,6 +137,14 @@
             <p class="fine" id="s-signin-note"></p>
             <p class="fine">Only the site a video comes from receives its own sign-in. Downloads started by an AI assistant (Devidm’s MCP server) never use it. Sites can restrict accounts used with download tools, so a secondary account is a sensible choice.</p>
           </div>
+          <div class="card" id="tools-card">
+            <h3>Video tools</h3>
+            <div id="tools-status" class="status-grid"></div>
+            <div class="bar hidden" id="tools-bar"><i></i></div>
+            <div class="row gap"><button class="primary" id="tools-install">Install or update</button><span class="fine" id="tools-step"></span></div>
+            <p class="error-text hidden" id="tools-error"></p>
+            <p class="fine" id="tools-note">yt-dlp fetches the video, FFmpeg joins and converts it, and Deno solves the JavaScript challenges YouTube sets before it offers every quality. They live in Devidm’s own folder (about 275 MB to download), and each is checked against its publisher’s checksum before it is used. Sites change often, so updating fixes most “the video site refused or changed” errors.</p>
+          </div>
           <div class="card">
             <h3>Schedule</h3>
             <div class="toggle-row"><div><b>Run downloads on a schedule</b><p>Resume everything at the start time and pause at the stop time, daily.</p></div><input type="checkbox" class="switch" id="s-sched" /></div>
@@ -230,7 +238,7 @@
       </div>
       <div class="media-box hidden" id="m-tools">
         <b>Video tools needed</b>
-        <p class="fine" id="mt-text">Devidm uses yt-dlp and FFmpeg to download video. They install into Devidm's own folder (about 200 MB), and each file is checked against its publisher's checksum first.</p>
+        <p class="fine" id="mt-text">Devidm uses yt-dlp, FFmpeg and Deno to download video. They install into Devidm's own folder (about 275 MB to download), and each file is checked against its publisher's checksum first.</p>
         <div class="bar hidden" id="mt-bar"><i></i></div>
         <div class="row gap"><button class="primary small" id="mt-install" type="button">Install video tools</button><span class="fine" id="mt-step"></span></div>
       </div>

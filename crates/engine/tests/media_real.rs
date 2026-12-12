@@ -6,6 +6,8 @@
 //!   and served by a throttled local server. Real yt-dlp, FFmpeg and HTTP, but synthetic content
 //!   (a test pattern), not a real site. Covers merging, MP3 conversion, pause and resume.
 //!
+//! * `deno_release_is_verified_and_installed`: the real latest Deno release for Windows, checked
+//!   against the checksum Deno publishes, unpacked to `deno.exe`, and skipped when already current.
 //! * `sign_in_reaches_only_its_own_site`: the video sign-in (a cookies file) reaches the site it
 //!   belongs to, never another site, and never for requests queued by an AI assistant (MCP).
 //!   Real yt-dlp against a local server. Outside Windows it uses yt-dlp from PATH.
@@ -326,4 +328,40 @@ async fn sign_in_reaches_only_its_own_site() {
     s.media_sign_in = SignIn::Off;
     m.set_settings(s).unwrap();
     m.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs internet; downloads Deno (about 45 MB)"]
+async fn deno_release_is_verified_and_installed() {
+    // A data folder of its own, so `Tools::locate` can be pointed at exactly this install.
+    let data = data_dir().join("deno-data");
+    let dir = devidm_engine::media::tools_dir(&data);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = devidm_engine::build_client(&Default::default()).unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let s2 = steps.clone();
+    let progress: mediatools::ProgressFn = Arc::new(move |step, _, _| {
+        let mut s = s2.lock().unwrap();
+        if s.last().map(String::as_str) != Some(step) {
+            s.push(step.to_string());
+        }
+    });
+
+    assert!(mediatools::install_deno(&client, &dir, &progress).await.expect("install Deno"), "first run downloads");
+    let exe = std::fs::read(dir.join("deno.exe")).unwrap();
+    println!("[deno] deno.exe {} bytes; steps {:?}", exe.len(), steps.lock().unwrap());
+    assert!(exe.starts_with(b"MZ") && exe.len() > 50_000_000, "a Windows program of the expected size");
+    let stamp = std::fs::read_to_string(dir.join("deno.sha256")).unwrap();
+    assert!(stamp.len() == 64 && stamp.chars().all(|c| c.is_ascii_hexdigit()), "{stamp:?}");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    assert!(!left.iter().any(|n| n.contains("download") || n.ends_with(".part")), "no leftovers: {left:?}");
+
+    steps.lock().unwrap().clear();
+    assert!(!mediatools::install_deno(&client, &dir, &progress).await.unwrap(), "already current: nothing downloaded");
+    assert_eq!(*steps.lock().unwrap(), vec!["Checking Deno".to_string()]);
+    if cfg!(windows) {
+        // Devidm's own copy is the one handed to yt-dlp (`--js-runtimes deno:<path>`).
+        assert_eq!(Tools::locate(&data).js_runtime, Some(("deno".to_string(), dir.join("deno.exe"))));
+    }
 }
