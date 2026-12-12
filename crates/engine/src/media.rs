@@ -7,7 +7,9 @@
 //! * Every user/extension-supplied option is validated against a strict whitelist.
 //! * yt-dlp's own config files are ignored (`--ignore-config`).
 //! * DRM-protected media is reported and refused; nothing here tries to get around DRM or
-//!   access restrictions.
+//!   access restrictions. When a site asks for a sign-in (YouTube's "confirm you're not a bot"),
+//!   the only answer offered is the user's own sign-in, and only if they turned it on
+//!   ([`SignIn`]).
 
 use crate::error::{EngineError, Result};
 use crate::job::{JobOutcome, JobShared, Phase};
@@ -74,6 +76,83 @@ impl MediaSpec {
             return Err("subtitle languages are not valid".into());
         }
         Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------ sign-in
+
+/// Browsers yt-dlp can read a sign-in from (`--cookies-from-browser`).
+pub const SIGN_IN_BROWSERS: &[&str] = &["firefox", "chrome", "chromium", "edge", "brave", "opera", "vivaldi", "whale"];
+
+/// Whether video sites see the user as signed in. Off unless the user turns it on.
+///
+/// Sites such as YouTube sometimes answer a connection with "sign in to confirm you're not a bot".
+/// Devidm never tries to get around that check; this lets the user answer it the way the site
+/// asks, with their own account. yt-dlp then sends each site only its own cookies, and the
+/// cookies never appear on a command line (only the browser name or the file's path do).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignIn {
+    #[default]
+    Off,
+    /// Read the sign-in from this browser at the start of each request (`--cookies-from-browser`).
+    Browser { browser: String },
+    /// A Netscape-format cookies file the user exported (`--cookies`).
+    CookiesFile { path: PathBuf },
+}
+
+impl SignIn {
+    pub fn is_on(&self) -> bool {
+        !matches!(self, SignIn::Off)
+    }
+
+    /// Checks the choice before it is saved and again before each use. A missing cookies file is
+    /// an error, because yt-dlp would otherwise skip it silently and create an empty one.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match self {
+            SignIn::Off => Ok(()),
+            SignIn::Browser { browser } if SIGN_IN_BROWSERS.contains(&browser.as_str()) => Ok(()),
+            SignIn::Browser { browser } => Err(format!("Devidm can't read a sign-in from \"{browser}\".")),
+            SignIn::CookiesFile { path } if !path.is_absolute() => {
+                Err("Video sign-in: choose the cookies file with its full path.".into())
+            }
+            SignIn::CookiesFile { path } if !path.is_file() => Err(format!(
+                "Video sign-in: the cookies file {} was not found. Choose it again in Settings › Video sign-in.",
+                path.display()
+            )),
+            SignIn::CookiesFile { .. } => Ok(()),
+        }
+    }
+
+    /// "Firefox", "your cookies file": for messages.
+    fn source_name(&self) -> String {
+        match self {
+            SignIn::Off => "your browser".into(),
+            SignIn::Browser { browser } => match browser.as_str() {
+                "firefox" => "Firefox".into(),
+                "chrome" => "Chrome".into(),
+                "edge" => "Edge".into(),
+                other => {
+                    let mut c = other.chars();
+                    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                }
+            },
+            SignIn::CookiesFile { .. } => "your cookies file".into(),
+        }
+    }
+
+    fn push_args(&self, args: &mut Vec<String>) {
+        match self {
+            SignIn::Off => {}
+            SignIn::Browser { browser } => {
+                args.push("--cookies-from-browser".into());
+                args.push(browser.clone());
+            }
+            SignIn::CookiesFile { path } => {
+                args.push("--cookies".into());
+                args.push(path.display().to_string());
+            }
+        }
     }
 }
 
@@ -144,6 +223,7 @@ fn runtime_args(tools: &Tools, args: &mut Vec<String>) {
 }
 
 /// Arguments for a download. Pure, so it can be tested without yt-dlp.
+#[allow(clippy::too_many_arguments)]
 pub fn build_args(
     url: &str,
     spec: &MediaSpec,
@@ -153,6 +233,7 @@ pub fn build_args(
     path_file: &Path,
     limit_kbps: u64,
     headers: &[(String, String)],
+    sign_in: &SignIn,
 ) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     push(&mut a, &["--ignore-config", "--encoding", "utf-8", "--newline", "--no-colors", "--continue", "--windows-filenames", "--trim-filenames", "180"]);
@@ -161,6 +242,7 @@ pub fn build_args(
     a.push("after_move:filepath".into());
     a.push(path_file.display().to_string());
     runtime_args(tools, &mut a);
+    sign_in.push_args(&mut a);
 
     a.push("-P".into());
     a.push(dir.display().to_string());
@@ -265,25 +347,56 @@ fn is_post_processing(line: &str) -> bool {
         .any(|p| line.starts_with(p))
 }
 
-/// Turn yt-dlp's last stderr lines into a clear error. DRM is reported plainly.
-pub fn classify_failure(stderr: &[String]) -> EngineError {
+/// Turn yt-dlp's last stderr lines into a clear error. DRM is reported plainly. Access checks are
+/// explained, never bypassed: the only remedy offered is the user's own sign-in.
+pub fn classify_failure(stderr: &[String], sign_in: &SignIn) -> EngineError {
     let errors: Vec<&String> = stderr.iter().filter(|l| l.contains("ERROR")).collect();
     let text = if errors.is_empty() { stderr.join(" ") } else { errors.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ") };
     let lower = text.to_ascii_lowercase();
+    let from = sign_in.source_name();
+    let media = |s: String| EngineError::Media(s);
+
+    // The sign-in itself could not be read. Checked first: these messages carry file paths.
+    if lower.contains("could not find") && (lower.contains("cookies database") || lower.contains("cookie database")) {
+        return media(format!("Devidm couldn't find a {from} sign-in on this computer. Open {from}, sign in to the site, close {from} once, then try again (Settings › Video sign-in)."));
+    }
+    if lower.contains("cookie database") || lower.contains("cookies database") || lower.contains("dpapi") || lower.contains("decrypt") && lower.contains("cookie") {
+        return media(format!("Devidm couldn't read the sign-in from {from}. Chrome, Edge and Brave lock and encrypt their sign-ins so other programs can't read them. Use Firefox or a cookies file instead (Settings › Video sign-in)."));
+    }
+    if lower.contains("netscape format") {
+        return media("The cookies file is not a cookies.txt (Netscape format) file. Export it again and choose it in Settings › Video sign-in.".into());
+    }
     if lower.contains("drm") {
         return EngineError::Drm;
     }
-    // Access checks are explained, never bypassed.
-    if lower.contains("not a bot") || lower.contains("confirm you") && lower.contains("sign in") {
-        return EngineError::Media(
-            "The site is asking this connection to prove it is a person (a bot check). Devidm does not get around access checks. Try again later or from another network.".into(),
-        );
+
+    if lower.contains("not a bot") || lower.contains("not a robot") {
+        return media(if sign_in.is_on() {
+            let fix = match sign_in {
+                SignIn::CookiesFile { .. } => "Sites expire exported sign-ins: export a fresh cookies file.".to_string(),
+                _ => format!("Check that you are signed in to the site in {from} (if you just signed in, close {from} once so the sign-in is saved)."),
+            };
+            format!("The site still asks this connection to prove it is a person (a bot check), even with the sign-in from {from}. {fix} Otherwise try again later or from another network.")
+        } else {
+            "The site is asking this connection to prove it is a person (a bot check). Devidm does not get around this check, but you can answer it with your own account: turn on Settings › Video sign-in. Or try again later or from another network.".into()
+        });
     }
     if lower.contains("private video") {
-        return EngineError::Media("This video is private, so it can't be downloaded.".into());
+        return media("This video is private, so it can't be downloaded.".into());
     }
-    if lower.contains("sign in") || lower.contains("log in") || lower.contains("logged-in") || lower.contains("login required") || lower.contains("members-only") || lower.contains("age-restricted") {
-        return EngineError::Media("This video needs you to be signed in (it may be members-only or age-restricted). Devidm can't sign in to sites yet.".into());
+    if lower.contains("confirm your age") || lower.contains("age-restricted") || lower.contains("age restricted") || lower.contains("inappropriate for some users") {
+        return media(if sign_in.is_on() {
+            format!("This video is age-restricted, and the account signed in through {from} could not confirm your age to the site.")
+        } else {
+            "This video is age-restricted: the site needs a signed-in account to confirm your age. Turn on Settings › Video sign-in to use your own.".into()
+        });
+    }
+    if lower.contains("sign in") || lower.contains("log in") || lower.contains("logged-in") || lower.contains("login required") || lower.contains("members-only") {
+        return media(if sign_in.is_on() {
+            format!("This video needs an account with access (it may be members-only). The account signed in through {from} doesn't have access, or the sign-in has expired.")
+        } else {
+            "This video needs you to be signed in (it may be members-only). Turn on Settings › Video sign-in to use your own account.".into()
+        });
     }
     if lower.contains("geo") && lower.contains("restrict") || lower.contains("not available in your country") {
         return EngineError::Media("This video is not available in your region.".into());
@@ -439,11 +552,13 @@ fn command(path: &Path) -> tokio::process::Command {
 }
 
 /// Ask yt-dlp what a link offers (without downloading anything).
-pub async fn inspect(tools: &Tools, url: &str, playlist: bool) -> Result<MediaInfo> {
+pub async fn inspect(tools: &Tools, url: &str, playlist: bool, sign_in: &SignIn) -> Result<MediaInfo> {
     let yt = tools.yt_dlp.as_ref().ok_or(EngineError::MediaToolsMissing)?;
+    sign_in.validate().map_err(EngineError::Media)?;
     let mut args: Vec<String> = Vec::new();
     push(&mut args, &["--ignore-config", "--encoding", "utf-8", "--skip-download", "-J", "--no-warnings"]);
     runtime_args(tools, &mut args);
+    sign_in.push_args(&mut args);
     args.push(if playlist { "--flat-playlist" } else { "--no-playlist" }.into());
     args.push("--".into());
     args.push(url.to_string());
@@ -452,7 +567,7 @@ pub async fn inspect(tools: &Tools, url: &str, playlist: bool) -> Result<MediaIn
         .map_err(|_| EngineError::Media("the site took too long to answer".into()))??;
     if !out.status.success() {
         let err: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().map(str::to_string).collect();
-        return Err(classify_failure(&err));
+        return Err(classify_failure(&err, sign_in));
     }
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| EngineError::Media(format!("unreadable answer from yt-dlp: {e}")))?;
     Ok(info_from(&v))
@@ -480,18 +595,20 @@ pub async fn run(
     temp_dir: &Path,
     limit_kbps: u64,
     headers: &[(String, String)],
+    sign_in: &SignIn,
     shared: Arc<JobShared>,
     cancel: CancellationToken,
 ) -> Result<JobOutcome> {
     spec.validate().map_err(EngineError::Media)?;
     let yt = tools.yt_dlp.as_ref().ok_or(EngineError::MediaToolsMissing)?;
+    sign_in.validate().map_err(EngineError::Media)?;
     tokio::fs::create_dir_all(dir).await?;
     let path_file = std::env::temp_dir().join(format!(
         "devidm-{}-{}.paths",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
-    let args = build_args(url, spec, dir, temp_dir, tools, &path_file, limit_kbps, headers);
+    let args = build_args(url, spec, dir, temp_dir, tools, &path_file, limit_kbps, headers, sign_in);
 
     shared.set_phase(Phase::Probing);
     if let Some(est) = spec.estimated_bytes {
@@ -561,7 +678,7 @@ pub async fn run(
     let _ = std::fs::remove_file(&path_file);
     if !status.success() {
         let t = tail.lock().unwrap().clone();
-        return Err(classify_failure(&t));
+        return Err(classify_failure(&t, sign_in));
     }
     let Some(first) = paths.first() else {
         return Err(EngineError::Media("yt-dlp finished but produced no file".into()));
@@ -605,7 +722,7 @@ mod tests {
     #[test]
     fn address_is_always_after_double_dash() {
         let spec = MediaSpec::default();
-        let a = build_args("--exec=calc", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[]);
+        let a = build_args("--exec=calc", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off);
         let i = a.iter().position(|x| x == "--").unwrap();
         assert_eq!(a[i + 1], "--exec=calc");
         assert_eq!(i + 2, a.len(), "nothing may follow the address");
@@ -627,7 +744,7 @@ mod tests {
         };
         spec.validate().unwrap();
         let tools = Tools { ffmpeg: Some(PathBuf::from("C:/t/ffmpeg.exe")), ..Default::default() };
-        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &tools, Path::new("p.txt"), 512, &[("Referer".into(), "https://e.com/".into()), ("Cookie".into(), "secret=1".into())]);
+        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &tools, Path::new("p.txt"), 512, &[("Referer".into(), "https://e.com/".into()), ("Cookie".into(), "secret=1".into())], &SignIn::Off);
         let s = a.join(" ");
         assert!(s.contains("-f bv*[height<=1080]+ba/b[height<=1080]"));
         assert!(s.contains("--merge-output-format mkv"));
@@ -641,7 +758,7 @@ mod tests {
     #[test]
     fn audio_extraction_arguments() {
         let spec = MediaSpec { audio_only: Some("mp3".into()), ..Default::default() };
-        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[]).join(" ");
+        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off).join(" ");
         assert!(a.contains("-x --audio-format mp3"));
         assert!(!a.contains("--merge-output-format"));
     }
@@ -731,29 +848,106 @@ mod tests {
         assert_eq!(i.playlist_count, Some(12));
     }
 
+    fn fail(line: &str, sign_in: &SignIn) -> String {
+        classify_failure(&[line.to_string()], sign_in).to_string()
+    }
+
+    const BOT: &str = "ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication.";
+
     #[test]
     fn access_checks_are_explained_not_bypassed() {
-        let bot = classify_failure(&["ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser".to_string()]);
-        let msg = bot.to_string();
+        let msg = fail(BOT, &SignIn::Off);
         assert!(msg.contains("bot check") && msg.contains("does not get around"), "{msg}");
-        assert!(!msg.contains("cookies"), "no pushing users toward cookie extraction");
-        assert!(classify_failure(&["ERROR: [vimeo] x: The web client only works when logged-in.".to_string()]).to_string().contains("signed in"));
-        assert!(classify_failure(&["ERROR: [youtube] x: Private video. Sign in if you've been granted access".to_string()]).to_string().contains("private"));
-        assert!(classify_failure(&["ERROR: x: This video is not available in your country".to_string()]).to_string().contains("region"));
+        assert!(msg.contains("Settings › Video sign-in"), "the user's own sign-in is the remedy offered: {msg}");
+        assert!(!msg.contains("--cookies"), "no yt-dlp flags in a message for people: {msg}");
+        assert!(fail("ERROR: [vimeo] x: The web client only works when logged-in.", &SignIn::Off).contains("signed in"));
+        assert!(fail("ERROR: [youtube] x: Private video. Sign in if you've been granted access", &SignIn::Off).contains("private"));
+        assert!(fail("ERROR: x: This video is not available in your country", &SignIn::Off).contains("region"));
+    }
+
+    #[test]
+    fn age_checks_are_not_reported_as_bot_checks() {
+        let age = "ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users.";
+        let msg = fail(age, &SignIn::Off);
+        assert!(msg.contains("age-restricted") && !msg.contains("bot"), "{msg}");
+        assert!(msg.contains("Video sign-in"), "{msg}");
+        let firefox = SignIn::Browser { browser: "firefox".into() };
+        assert!(fail(age, &firefox).contains("Firefox could not confirm your age"));
+    }
+
+    #[test]
+    fn signed_in_failures_say_what_to_fix() {
+        let firefox = SignIn::Browser { browser: "firefox".into() };
+        let msg = fail(BOT, &firefox);
+        assert!(msg.contains("still") && msg.contains("Firefox"), "{msg}");
+        let file = SignIn::CookiesFile { path: PathBuf::from("/c.txt") };
+        assert!(fail(BOT, &file).contains("export a fresh cookies file"));
+
+        let chrome = SignIn::Browser { browser: "chrome".into() };
+        let locked = fail("ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271  for more info", &chrome);
+        assert!(locked.contains("Chrome") && locked.contains("Firefox or a cookies file"), "{locked}");
+        let encrypted = fail("ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info", &chrome);
+        assert!(encrypted.contains("couldn't read the sign-in from Chrome"), "{encrypted}");
+        let missing = fail(r"ERROR: could not find firefox cookies database in 'C:\Users\Andrma\AppData\Roaming\Mozilla\Firefox\Profiles'", &firefox);
+        assert!(missing.contains("couldn't find a Firefox sign-in"), "{missing}");
+        let bad = fail("ERROR: '/c.txt' does not look like a Netscape format cookies file", &file);
+        assert!(bad.contains("Netscape"), "{bad}");
+    }
+
+    #[test]
+    fn sign_in_reaches_yt_dlp_only_as_a_browser_name_or_a_path() {
+        let args = |si: &SignIn| build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], si);
+        let off = args(&SignIn::Off);
+        assert!(!off.iter().any(|a| a.starts_with("--cookies")), "off by default: {off:?}");
+
+        let a = args(&SignIn::Browser { browser: "firefox".into() });
+        let i = a.iter().position(|x| x == "--cookies-from-browser").unwrap();
+        assert_eq!(a[i + 1], "firefox");
+        assert!(i < a.iter().position(|x| x == "--").unwrap(), "options come before the address");
+
+        let a = args(&SignIn::CookiesFile { path: PathBuf::from("/home/u/yt.txt") });
+        let i = a.iter().position(|x| x == "--cookies").unwrap();
+        assert_eq!(a[i + 1], "/home/u/yt.txt");
+    }
+
+    #[test]
+    fn sign_in_choices_are_validated() {
+        assert!(SignIn::Off.validate().is_ok());
+        assert!(SignIn::Browser { browser: "firefox".into() }.validate().is_ok());
+        assert!(SignIn::Browser { browser: "firefox --exec calc".into() }.validate().is_err());
+        assert!(SignIn::Browser { browser: "".into() }.validate().is_err());
+        assert!(SignIn::CookiesFile { path: PathBuf::from("cookies.txt") }.validate().is_err(), "relative paths are refused");
+        let dir = std::env::temp_dir().join(format!("devidm-signin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cookies.txt");
+        let missing = SignIn::CookiesFile { path: file.clone() };
+        assert!(missing.validate().unwrap_err().contains("not found"), "yt-dlp would silently create a missing file");
+        std::fs::write(&file, "# Netscape HTTP Cookie File\n").unwrap();
+        assert!(missing.validate().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_in_setting_round_trips_and_defaults_to_off() {
+        let v = serde_json::to_value(SignIn::Browser { browser: "firefox".into() }).unwrap();
+        assert_eq!(v, json!({"kind": "browser", "browser": "firefox"}));
+        let f: SignIn = serde_json::from_value(json!({"kind": "cookies_file", "path": "C:/x/c.txt"})).unwrap();
+        assert_eq!(f, SignIn::CookiesFile { path: PathBuf::from("C:/x/c.txt") });
+        assert_eq!(SignIn::default(), SignIn::Off);
     }
 
     #[test]
     fn output_is_forced_to_utf8() {
-        let a = build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[]);
+        let a = build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off);
         let i = a.iter().position(|x| x == "--encoding").unwrap();
         assert_eq!(a[i + 1], "utf-8");
     }
 
     #[test]
     fn failures_are_explained_and_drm_is_refused() {
-        let drm = classify_failure(&["ERROR: [youtube] abc: This video is DRM protected".to_string()]);
+        let drm = classify_failure(&["ERROR: [youtube] abc: This video is DRM protected".to_string()], &SignIn::Off);
         assert!(matches!(drm, EngineError::Drm));
-        let other = classify_failure(&["WARNING: x".into(), "ERROR: [generic] Unsupported URL: https://e.com".into()]);
+        let other = classify_failure(&["WARNING: x".into(), "ERROR: [generic] Unsupported URL: https://e.com".into()], &SignIn::Off);
         assert!(other.to_string().contains("Unsupported URL"));
         assert_eq!(other.code(), "media");
     }

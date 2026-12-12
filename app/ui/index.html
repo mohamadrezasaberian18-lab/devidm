@@ -124,6 +124,19 @@
               <div class="toggle-row compact"><div><b>IPv4 only</b></div><input type="checkbox" class="switch" id="s-ipv4" /></div>
             </div>
           </div>
+          <div class="card" id="signin-card">
+            <h3>Video sign-in</h3>
+            <p class="fine card-intro">Video sites, YouTube most often, sometimes ask a connection to sign in to prove it is a person (“confirm you’re not a bot”). Devidm never tries to get around that check, but it can answer it with the sign-in you already use. Off unless you choose a source.</p>
+            <div class="field"><label for="s-signin">Use the sign-in from</label>
+              <select id="s-signin">
+                <option value="off">Nowhere (don’t sign in)</option>
+                <option value="firefox">Firefox</option>
+                <option value="file">A cookies.txt file</option>
+              </select></div>
+            <div class="field hidden" id="s-cookies-field"><label for="s-cookies">Cookies file (cookies.txt, Netscape format)</label><div class="row"><input id="s-cookies" type="text" spellcheck="false" placeholder="Full path to the exported file" /><button class="ghost" id="s-cookies-pick">Browse</button></div></div>
+            <p class="fine" id="s-signin-note"></p>
+            <p class="fine">Only the site a video comes from receives its own sign-in. Downloads started by an AI assistant (Devidm’s MCP server) never use it. Sites can restrict accounts used with download tools, so a secondary account is a sensible choice.</p>
+          </div>
           <div class="card">
             <h3>Schedule</h3>
             <div class="toggle-row"><div><b>Run downloads on a schedule</b><p>Resume everything at the start time and pause at the stop time, daily.</p></div><input type="checkbox" class="switch" id="s-sched" /></div>
@@ -243,6 +256,7 @@
       <div class="field" id="m-sha-field"><label>Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verifies the file after download" spellcheck="false" /></div>
       <div class="toggle-row compact"><div><b>Add paused</b></div><input type="checkbox" class="switch" id="m-paused" /></div>
       <p class="error-text hidden" id="m-error"></p>
+      <div class="row gap hidden" id="m-signin-row"><button class="ghost small" id="m-signin" type="button">Set up video sign-in</button></div>
       <div class="modal-actions"><button class="ghost" id="m-cancel">Cancel</button><button class="primary" id="m-ok">Download</button></div>
     </div>
   </div>

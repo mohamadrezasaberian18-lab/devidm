@@ -309,7 +309,7 @@ const DIAG = {
   checksum: ["The file didn't match its expected SHA-256", ["The file may be corrupted or tampered with. It was not marked complete. Retry, or verify the checksum you entered."]],
   size_mismatch: ["The server sent the wrong amount of data", ["Retry the download. If it repeats, the server is misreporting the file size."]],
   http: ["The server returned an error", ["Server-side (5xx) errors are usually temporary — retry later."]],
-  media: ["The video site refused or changed", ["Sites change often. Updating the video tools (New download → Video & audio options → Install video tools) fixes most extraction errors.", "Private, members-only or region-locked videos can't be downloaded without signing in, which Devidm doesn't do yet."]],
+  media: ["The video site refused or changed", ["Sites change often. Updating the video tools (New download → Video & audio options → Install video tools) fixes most extraction errors.", "A bot check (“confirm you’re not a bot”), members-only or age-restricted video needs a signed-in account: turn on Settings › Video sign-in, then press Retry. Private and region-locked videos can't be downloaded."]],
   media_tools_missing: ["Video tools are not installed", ["Open New download, press “Video & audio options”, then “Install video tools”. Your download stays in the list and will retry."]],
   drm: ["This video is DRM-protected", ["DRM-protected streams (for example Netflix or Disney+) are encrypted on purpose. Devidm does not bypass DRM, so this can't be downloaded."]],
 };
@@ -442,7 +442,7 @@ function openAdd(prefill = {}) {
   $("#m-name").value = prefill.file_name || "";
   $("#m-dir").value = ""; $("#m-sha").value = ""; $("#m-conns").value = "";
   $("#m-paused").checked = false;
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   pendingHeaders = prefill.headers || [];
   pendingSource = prefill.source || "manual";
   resetMedia();
@@ -454,7 +454,11 @@ function closeAdd() { $("#modal").classList.add("hidden"); }
 
 /* ---------- video & audio options ---------- */
 let media = null; // { info, url } once a link has been inspected
-const mErr = (msg) => { const e = $("#m-error"); e.textContent = msg; e.classList.remove("hidden"); };
+const mErr = (msg) => {
+  const e = $("#m-error"); e.textContent = msg; e.classList.remove("hidden");
+  $("#m-signin-row").classList.toggle("hidden", !String(msg).includes("Video sign-in"));
+};
+const mErrClear = () => { $("#m-error").classList.add("hidden"); $("#m-signin-row").classList.add("hidden"); };
 
 function resetMedia() {
   media = null; hf = null;
@@ -468,7 +472,7 @@ function resetMedia() {
 
 async function fetchMedia() {
   const urls = $("#m-url").value.split(/\s+/).filter(Boolean);
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   if (urls.length !== 1 || !/^https?:\/\//i.test(urls[0])) return mErr("Paste one video address first.");
   const st = await invoke("media_tools_status").catch(() => null);
   if (!st?.yt_dlp) {
@@ -566,7 +570,7 @@ function openHf() {
 
 async function fetchHf() {
   const v = $("#m-url").value.trim();
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   if (!(HF_PAGE.test(v) || HF_BARE.test(v))) return mErr("Paste a Hugging Face model address first (huggingface.co/owner/name).");
   const btn = $("#mh-list");
   btn.disabled = true; busy(btn, "Listing…");
@@ -702,6 +706,14 @@ async function loadSettings() {
   $("#s-ua").value = e.user_agent;
   $("#s-stall").value = e.stall_timeout_secs;
   $("#s-ipv4").checked = e.ipv4_only;
+  const si = e.media_sign_in || { kind: "off" };
+  const choice = si.kind === "browser" ? si.browser : si.kind === "cookies_file" ? "file" : "off";
+  const sel = $("#s-signin");
+  // A browser set outside this screen (settings.json) is kept rather than silently dropped.
+  if (![...sel.options].some((o) => o.value === choice)) sel.add(new Option(choice, choice));
+  sel.value = choice;
+  $("#s-cookies").value = si.kind === "cookies_file" ? si.path : "";
+  signInUI();
   $("#s-sched").checked = a.schedule.enabled;
   $("#s-sched-start").value = a.schedule.start;
   $("#s-sched-stop").value = a.schedule.stop;
@@ -729,6 +741,7 @@ async function saveSettings() {
     user_agent: $("#s-ua").value.trim() || s.engine.user_agent,
     stall_timeout_secs: num("#s-stall", 30),
     ipv4_only: $("#s-ipv4").checked,
+    media_sign_in: signInChoice(),
   };
   const app = { ...s.app,
     theme: $("#s-theme button.on")?.dataset.v || "dark",
@@ -742,6 +755,28 @@ async function saveSettings() {
   await call("save_settings", { engine, app });
   await loadSettings();
   toast("Settings saved");
+}
+
+const SIGNIN_NOTES = {
+  off: "Without a sign-in, a bot check usually clears by itself later, or from another network. VPNs and shared connections are asked most often.",
+  firefox: "Sign in to the site in Firefox, then close Firefox once so the sign-in is saved. Devidm reads it each time it looks up or downloads a video. Chrome, Edge and Brave are not offered because they lock and encrypt their sign-ins so other programs can't read them; for those, export a cookies.txt file.",
+  file: "Export the site's cookies with a cookies.txt browser extension and choose the file. Sites expire exported sign-ins, so export again if the bot check comes back. Keep the file private: whoever has it is signed in as you.",
+};
+function signInUI() {
+  const v = $("#s-signin").value;
+  $("#s-cookies-field").classList.toggle("hidden", v !== "file");
+  $("#s-signin-note").textContent = SIGNIN_NOTES[v] || SIGNIN_NOTES.firefox;
+}
+function signInChoice() {
+  const v = $("#s-signin").value;
+  if (v === "off") return { kind: "off" };
+  if (v === "file") return { kind: "cookies_file", path: $("#s-cookies").value.trim() };
+  return { kind: "browser", browser: v };
+}
+function openSignInSettings() {
+  closeAdd();
+  showView("settings");
+  requestAnimationFrame(() => { $("#signin-card").scrollIntoView({ block: "center" }); $("#s-signin").focus(); });
 }
 
 /* ---------- browser view ---------- */
@@ -843,6 +878,12 @@ function bind() {
   $("#modal").addEventListener("mousedown", (e) => { if (e.target.id === "modal") closeAdd(); });
   $("#m-dir-pick").onclick = async () => { const d = await T.dialog.open({ directory: true }); if (d) $("#m-dir").value = d; };
   $("#s-dir-pick").onclick = async () => { const d = await T.dialog.open({ directory: true }); if (d) $("#s-dir").value = d; };
+  $("#s-cookies-pick").onclick = async () => {
+    const f = await T.dialog.open({ title: "Choose a cookies.txt file", filters: [{ name: "Cookies file", extensions: ["txt"] }, { name: "All files", extensions: ["*"] }] });
+    if (f) $("#s-cookies").value = f;
+  };
+  $("#s-signin").onchange = signInUI;
+  $("#m-signin").onclick = openSignInSettings;
   $("#btn-save-settings").onclick = saveSettings;
   $("#s-theme").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;

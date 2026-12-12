@@ -141,7 +141,7 @@ fn media_tools_status(s: State<'_, AppState>) -> MediaToolsStatus {
 /// Ask yt-dlp what a link offers. Nothing is downloaded.
 #[tauri::command]
 async fn media_inspect(s: State<'_, AppState>, url: String, playlist: bool) -> Res<devidm_engine::media::MediaInfo> {
-    s.manager.media_inspect(&url, playlist).await.map_err(|e| e.to_string())
+    s.manager.media_inspect(&url, playlist, Some("manual")).await.map_err(|e| e.to_string())
 }
 
 /// List a Hugging Face repository's files and the choices it offers. The token is optional, used

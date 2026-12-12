@@ -6,11 +6,16 @@
 //!   and served by a throttled local server. Real yt-dlp, FFmpeg and HTTP, but synthetic content
 //!   (a test pattern), not a real site. Covers merging, MP3 conversion, pause and resume.
 //!
+//! * `sign_in_reaches_only_its_own_site`: the video sign-in (a cookies file) reaches the site it
+//!   belongs to, never another site, and never for requests queued by an AI assistant (MCP).
+//!   Real yt-dlp against a local server. Outside Windows it uses yt-dlp from PATH.
+//!
 //! They need internet and download ~200 MB of tools the first time, so they are ignored by default:
 //!   DEVIDM_MEDIA_TEST_DIR=E:\scratch cargo test -p devidm-engine --test media_real -- --ignored --nocapture --test-threads=1
 //! Tools are cached in that folder, so later runs are quick.
 
-use devidm_engine::media::{MediaSpec, Tools};
+use devidm_engine::manager::ASSISTANT_SOURCE;
+use devidm_engine::media::{MediaSpec, SignIn, Tools};
 use devidm_engine::{mediatools, AddRequest, Manager, TaskStatus, TaskView};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -83,7 +88,7 @@ async fn real_site_download() {
     let (m, tools, out) = setup().await;
     let url = "https://archive.org/details/BigBuckBunny_124";
 
-    let info = m.media_inspect(url, false).await.expect("inspect");
+    let info = m.media_inspect(url, false, None).await.expect("inspect");
     println!("[inspect] {:?}, {:?}s, {} presets", info.title, info.duration_secs, info.presets.len());
     for p in &info.presets {
         println!("          - {:<14} est {:?}", p.label, p.estimated_bytes);
@@ -172,7 +177,7 @@ async fn hls_merge_pause_resume() {
     let port = serve(hls.clone(), Duration::from_millis(450));
     let url = format!("http://127.0.0.1:{port}/master.m3u8");
 
-    let info = m.media_inspect(&url, false).await.expect("inspect hls");
+    let info = m.media_inspect(&url, false, None).await.expect("inspect hls");
     println!("[inspect] presets: {:?}", info.presets.iter().map(|p| p.label.as_str()).collect::<Vec<_>>());
     assert!(info.presets.iter().any(|p| p.label == "360p"));
 
@@ -218,5 +223,107 @@ async fn hls_merge_pause_resume() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!temp.exists(), "removing the task cleans its partial files");
 
+    m.shutdown().await;
+}
+
+/// Serves any `/<name>.mp4` as a small video file and records the `Cookie` header of every
+/// request ("" when there was none).
+fn serve_recording_cookies() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let rec = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let rec = rec.clone();
+            std::thread::spawn(move || {
+                let mut s = s;
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let cookie = req.lines().find_map(|l| l.strip_prefix("Cookie: ").or_else(|| l.strip_prefix("cookie: "))).unwrap_or("").to_string();
+                rec.lock().unwrap().push(cookie);
+                let body = vec![0u8; 64 * 1024];
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes());
+                if !req.starts_with("HEAD ") {
+                    let _ = s.write_all(&body);
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yt-dlp (installed from the internet on Windows, from PATH elsewhere)"]
+async fn sign_in_reaches_only_its_own_site() {
+    let (m, out) = if cfg!(windows) {
+        let (m, _, out) = setup().await;
+        (m, out)
+    } else {
+        let data = data_dir();
+        let out = data.join("downloads");
+        std::fs::create_dir_all(&out).unwrap();
+        let m = Manager::open(&data).unwrap();
+        assert!(m.media_tools().ready(), "put yt-dlp on PATH");
+        (m, out)
+    };
+    let out = out.join("sign-in");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let (port, seen) = serve_recording_cookies();
+    let url = |name: &str| format!("http://127.0.0.1:{port}/{name}.mp4");
+
+    // A cookies file holding a sign-in for this site and one for a different site.
+    let cookies = data_dir().join("sign-in-cookies.txt");
+    std::fs::write(
+        &cookies,
+        "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t4102444800\tSID\tsigned-in-as-you\n.example.com\tTRUE\t/\tFALSE\t4102444800\tOTHER\tnot-for-this-site\n",
+    )
+    .unwrap();
+    let mut s = m.settings();
+    s.media_sign_in = SignIn::CookiesFile { path: cookies.clone() };
+    m.set_settings(s.clone()).unwrap();
+
+    let download = |name: &str, source: &str| {
+        m.add(AddRequest { url: url(name), dir: Some(out.clone()), media: Some(MediaSpec::default()), source: Some(source.into()), ..Default::default() })
+            .unwrap()
+    };
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+    // 1. The user's own download is signed in, with this site's cookie only.
+    let id = download("mine", "manual");
+    wait_for(&m, id, "signed-in download", Duration::from_secs(120), |t| t.status == TaskStatus::Completed).await;
+    let got = take();
+    println!("[sign-in] user download sent: {got:?}");
+    assert!(!got.is_empty() && got.iter().all(|c| c.contains("SID=signed-in-as-you")), "{got:?}");
+    assert!(got.iter().all(|c| !c.contains("OTHER")), "another site's cookie leaked: {got:?}");
+
+    // 2. The same kind of download queued by an assistant is never signed in.
+    let id = download("assistant", ASSISTANT_SOURCE);
+    wait_for(&m, id, "assistant download", Duration::from_secs(120), |t| t.status == TaskStatus::Completed).await;
+    let got = take();
+    println!("[sign-in] assistant download sent: {got:?}");
+    assert!(!got.is_empty() && got.iter().all(|c| c.is_empty()), "{got:?}");
+
+    // 3. Inspection follows the same rule.
+    m.media_inspect(&url("look"), false, Some("manual")).await.expect("inspect");
+    assert!(take().iter().all(|c| c.contains("SID=signed-in-as-you")));
+    m.media_inspect(&url("look"), false, Some(ASSISTANT_SOURCE)).await.expect("inspect as assistant");
+    assert!(take().iter().all(|c| c.is_empty()));
+
+    // 4. A cookies file that disappeared is reported, and yt-dlp never runs (it would quietly
+    //    create an empty file in its place).
+    std::fs::remove_file(&cookies).unwrap();
+    let id = download("gone", "manual");
+    let t = wait_for(&m, id, "failure", Duration::from_secs(30), |t| t.status == TaskStatus::Failed).await;
+    println!("[sign-in] missing file: {:?}", t.error);
+    assert!(t.error.as_deref().unwrap_or("").contains("was not found"), "{:?}", t.error);
+    assert!(take().is_empty(), "nothing was requested");
+    assert!(!cookies.exists(), "the missing file was not re-created");
+
+    s.media_sign_in = SignIn::Off;
+    m.set_settings(s).unwrap();
     m.shutdown().await;
 }

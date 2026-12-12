@@ -171,7 +171,8 @@ pub async fn handle(m: &Manager, op: &str, args: &Value) -> Result<Value, String
         "media_inspect" => {
             let url = args.get("url").and_then(Value::as_str).ok_or("missing url")?;
             let playlist = args.get("playlist").and_then(Value::as_bool).unwrap_or(false);
-            let info = m.media_inspect(url, playlist).await.map_err(|e| e.to_string())?;
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("cli");
+            let info = m.media_inspect(url, playlist, Some(source)).await.map_err(|e| e.to_string())?;
             serde_json::to_value(info).map_err(|e| e.to_string())
         }
         "video_add" => {
@@ -180,7 +181,8 @@ pub async fn handle(m: &Manager, op: &str, args: &Value) -> Result<Value, String
                 return Ok(json!({ "id": existing.id, "duplicate": true, "task": summary(&existing) }));
             }
             let playlist = args.get("playlist").and_then(Value::as_bool).unwrap_or(false);
-            let info = m.media_inspect(&url, playlist).await.map_err(|e| e.to_string())?;
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("cli").to_string();
+            let info = m.media_inspect(&url, playlist, Some(&source)).await.map_err(|e| e.to_string())?;
             if info.drm {
                 return Err(crate::EngineError::Drm.to_string());
             }
@@ -216,7 +218,7 @@ pub async fn handle(m: &Manager, op: &str, args: &Value) -> Result<Value, String
                     dir: args.get("dir").and_then(Value::as_str).filter(|d| !d.is_empty()).map(PathBuf::from),
                     start_paused: args.get("paused").and_then(Value::as_bool).unwrap_or(false),
                     media: Some(spec),
-                    source: Some(args.get("source").and_then(Value::as_str).unwrap_or("cli").to_string()),
+                    source: Some(source),
                     ..Default::default()
                 })
                 .map_err(|e| e.to_string())?;

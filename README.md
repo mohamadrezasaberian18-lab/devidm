@@ -60,7 +60,11 @@ Media downloads run yt-dlp (and FFmpeg for merging and conversion) as a supervis
 - **Tools install into `<data>/tools`,** from the yt-dlp and yt-dlp/FFmpeg-Builds GitHub releases, and each file is verified against the publisher's SHA-256 before it is moved into place. No admin rights, nothing outside the data folder.
 - **Safe invocation:** the address always follows `--`; every option is validated against a whitelist; yt-dlp's config files are ignored; cookies are never put on a command line.
 - **Pause** kills the whole process tree; **resume** reuses a per-task partial folder (`.devidm-media-<id>`), which removing the task deletes.
-- **DRM and access checks are never bypassed.** DRM-protected streams are refused with an explanation. Bot checks, private and members-only videos are reported plainly; Devidm cannot sign in to sites yet.
+- **DRM and access checks are never bypassed.** DRM-protected streams are refused with an explanation. Bot checks ("confirm you're not a bot"), age-restricted and members-only videos are explained, and the only remedy offered is the user's own sign-in (below). Private and region-locked videos are reported plainly.
+- **Video sign-in** (Settings › Video sign-in, **off by default**). When a site asks the connection to sign in, Devidm can answer with the sign-in you already use: read from **Firefox** on each lookup and download (`--cookies-from-browser firefox`), or from a **cookies.txt file** you exported (`--cookies <path>`). Only the browser name or the file's path is passed, never a cookie.
+  - Chrome, Edge and Brave are not offered: on Windows they lock their cookie store and encrypt it (App-Bound Encryption) so no other program can read it. Their users can export a cookies.txt file.
+  - yt-dlp sends each site only its own cookies. Lookups and downloads started from the **MCP server never use the sign-in** (requests labelled `mcp`), so an assistant cannot make signed-in requests.
+  - A cookies file that has gone missing stops the job with an explanation, because yt-dlp would otherwise skip it silently and create an empty one.
 
 ### Hugging Face models (`crates/engine/src/hf.rs`)
 Add dialog → **Hugging Face model** (or paste a model page and press Download). Devidm lists the repository, offers one choice per GGUF quantisation (smallest first, shards grouped), the safetensors weights with config and tokenizer, config only, or all files, plus a per-file checklist.
@@ -152,13 +156,14 @@ Browser setup: open Devidm → **Browser** → *Connect browsers* (writes per-us
 | CLI against the real app | `devidm.exe` with the app running (isolated data folder): add, duplicate detection, list, status, `wait` exit codes, stats, model list and download; real mid-download **pause** (bytes frozen at 4,653,056 while paused), **resume** from 28% not 0, final file SHA-256 identical to the source; `remove` kept the file; "app not running" reported plainly |
 | MCP over the real process | JSON-RPC to `devidm.exe mcp` → running app: handshake, tool list, listing, a real public HTTPS download into a sub-folder, Hugging Face preset download; loopback, cloud-metadata address, 6 folder-escape attempts and 3 file-name tricks all refused; no delete/settings/exec tool exists |
 | YouTube | **Not verified.** From the test connection YouTube answered "sign in to confirm you're not a bot"; Devidm reports this and does not work around it |
+| Video sign-in (2026-12-12) | Real yt-dlp 2026.12.06 against a local server that records `Cookie` headers (`sign_in_reaches_only_its_own_site`): a user's download sent the site its own cookie on every request and never another site's; the same download queued as `mcp` sent none; lookups behave the same; a deleted cookies file failed with an explanation and was not re-created. A Firefox profile was read with `--cookies-from-browser firefox` and only the matching cookie was sent. The real yt-dlp errors for "no Firefox profile" and "not a Netscape cookies file" are matched by the error messages. Settings card and the dialog's **Set up video sign-in** button checked in the UI with a stubbed backend. **Not verified:** a signed-in download from YouTube itself (not reachable from the test machine), and Firefox on Windows. |
 
 Run the real-network tests with `DEVIDM_MEDIA_TEST_DIR=<scratch folder> cargo test -p devidm-engine --test media_real -- --ignored --test-threads=1`.
 `DEVIDM_DATA_DIR` moves the app's data folder (used for isolated tests). `DEVIDM_DEBUG_PORT` (debug builds only) opens the UI debug port.
 
 ## Not done yet (honest list)
 - **Torrent/magnet:** not implemented. Plan: librqbit (Rust) as a separate job type.
-- **Media:** no signed-in downloads (cookies), no automatic detection of media on pages from the browser extension, and the quality picker is only in the Add dialog. DRM-protected streams are out of scope by design.
+- **Media:** video sign-in reads only Firefox or a cookies.txt file (Chromium browsers encrypt their cookies on Windows); no automatic detection of media on pages from the browser extension; the quality picker is only in the Add dialog. DRM-protected streams are out of scope by design.
 - **Protocols:** HTTP/1.1 only for downloads (chosen for real parallel TCP connections). No HTTP/3, FTP/SFTP or mirror lists.
 - **Persistence:** JSON files, not SQLite. Fine for thousands of entries; SQLite plus history search and tags is the next step.
 - **Not built:** compact floating window, file/protocol associations, clipboard watcher, per-site folders and naming rules, auto-updater, AI features.

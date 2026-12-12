@@ -6,7 +6,7 @@ use crate::fsutil::{atomic_write, sanitize_filename};
 use crate::hf;
 use crate::job::{self, JobConfig, JobShared, Phase, Segment};
 use crate::limiter::RateLimiter;
-use crate::media::{self, MediaSpec, Tools};
+use crate::media::{self, MediaSpec, SignIn, Tools};
 use crate::probe::{parse_url, ProbeInfo};
 use crate::{build_client, ClientOptions};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,13 @@ pub struct Settings {
     pub proxy: Option<String>,
     pub ipv4_only: bool,
     pub stall_timeout_secs: u64,
+    /// Video sites: use the user's own sign-in (from a browser or a cookies file). Off by default.
+    pub media_sign_in: SignIn,
 }
+
+/// Downloads queued by an AI assistant through the MCP server carry this source. They never use
+/// the user's video sign-in: an assistant must not be able to make signed-in requests to sites.
+pub const ASSISTANT_SOURCE: &str = "mcp";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -52,6 +58,7 @@ impl Default for Settings {
             proxy: None,
             ipv4_only: false,
             stall_timeout_secs: 30,
+            media_sign_in: SignIn::Off,
         }
     }
 }
@@ -70,6 +77,15 @@ impl Settings {
             proxy: self.proxy.clone(),
             ipv4_only: self.ipv4_only,
             ..Default::default()
+        }
+    }
+
+    /// The video sign-in a request from `source` may use.
+    fn sign_in_for(&self, source: Option<&str>) -> SignIn {
+        if source == Some(ASSISTANT_SOURCE) {
+            SignIn::Off
+        } else {
+            self.media_sign_in.clone()
         }
     }
 }
@@ -289,6 +305,7 @@ impl Manager {
         s.max_concurrent = s.max_concurrent.clamp(1, 32);
         s.connections_per_download = s.connections_per_download.clamp(1, 32);
         s.stall_timeout_secs = s.stall_timeout_secs.clamp(5, 600);
+        s.media_sign_in.validate().map_err(EngineError::Media)?;
         let client = build_client(&s.client_options())?;
         *self.inner.client.write().unwrap() = client;
         self.inner.global.set_rate(s.speed_limit_kbps * 1024);
@@ -569,7 +586,8 @@ impl Manager {
                 if let Some(spec) = e.rec.media.clone() {
                     let limit = [settings.speed_limit_kbps, e.rec.speed_limit_kbps.unwrap_or(0)].into_iter().filter(|v| *v > 0).min().unwrap_or(0);
                     let temp = e.rec.dir.join(format!(".devidm-media-{}", e.rec.id));
-                    media_start.push((e.rec.id, spec, e.rec.url.clone(), e.rec.dir.clone(), temp, limit, e.rec.headers.clone(), e.shared.clone(), token));
+                    let sign_in = settings.sign_in_for(e.rec.source.as_deref());
+                    media_start.push((e.rec.id, spec, e.rec.url.clone(), e.rec.dir.clone(), temp, limit, e.rec.headers.clone(), sign_in, e.shared.clone(), token));
                     let _ = self.inner.events.send(Event::Changed { task: view(e) });
                     continue;
                 }
@@ -593,11 +611,11 @@ impl Manager {
                 st.was_busy = true;
             }
         }
-        for (id, spec, url, dir, temp, limit, headers, shared, token) in media_start {
+        for (id, spec, url, dir, temp, limit, headers, sign_in, shared, token) in media_start {
             let m = self.clone();
             let tools = Tools::locate(&self.inner.data_dir);
             tokio::spawn(async move {
-                let res = media::run(&tools, &url, &spec, &dir, &temp, limit, &headers, shared.clone(), token).await;
+                let res = media::run(&tools, &url, &spec, &dir, &temp, limit, &headers, &sign_in, shared.clone(), token).await;
                 m.finish(id, &shared, res);
             });
         }
@@ -748,10 +766,12 @@ impl Manager {
         Tools::locate(&self.inner.data_dir)
     }
 
-    /// Ask yt-dlp what a link offers, without downloading it.
-    pub async fn media_inspect(&self, url: &str, playlist: bool) -> crate::Result<media::MediaInfo> {
+    /// Ask yt-dlp what a link offers, without downloading it. `source` is who asked ("manual",
+    /// "cli", [`ASSISTANT_SOURCE`]…); it decides whether the video sign-in may be used.
+    pub async fn media_inspect(&self, url: &str, playlist: bool, source: Option<&str>) -> crate::Result<media::MediaInfo> {
         let url = parse_url(url)?;
-        media::inspect(&self.media_tools(), url.as_str(), playlist).await
+        let sign_in = self.settings().sign_in_for(source);
+        media::inspect(&self.media_tools(), url.as_str(), playlist, &sign_in).await
     }
 
     /// List a Hugging Face repository and the choices it offers (nothing is downloaded).
@@ -874,5 +894,20 @@ mod tests {
         assert_ne!(normalize_url("https://example.com/a.zip?x=1"), normalize_url("https://example.com/a.zip?x=2"));
         assert_eq!(normalize_url("not a url"), None);
         assert_eq!(normalize_url("ftp://example.com/a.zip"), None);
+    }
+
+    #[test]
+    fn assistant_requests_never_use_the_video_sign_in() {
+        use super::{Settings, SignIn, ASSISTANT_SOURCE};
+        let firefox = SignIn::Browser { browser: "firefox".into() };
+        let s = Settings { media_sign_in: firefox.clone(), ..Default::default() };
+        assert_eq!(s.sign_in_for(Some(ASSISTANT_SOURCE)), SignIn::Off);
+        for source in [None, Some("manual"), Some("clipboard"), Some("cli"), Some("chrome")] {
+            assert_eq!(s.sign_in_for(source), firefox, "{source:?}");
+        }
+        assert_eq!(Settings::default().sign_in_for(Some("manual")), SignIn::Off, "off unless turned on");
+        // Settings files written before this option existed still load, with sign-in off.
+        let old: Settings = serde_json::from_str(r#"{"max_concurrent": 2}"#).unwrap();
+        assert_eq!(old.media_sign_in, SignIn::Off);
     }
 }
