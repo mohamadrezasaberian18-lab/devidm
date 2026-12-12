@@ -11,6 +11,10 @@
 //! * `sign_in_reaches_only_its_own_site`: the video sign-in (a cookies file) reaches the site it
 //!   belongs to, never another site, and never for requests queued by an AI assistant (MCP).
 //!   Real yt-dlp against a local server. Outside Windows it uses yt-dlp from PATH.
+//! * `proxy_carries_every_video_connection`: Settings › Network's proxy (HTTP and SOCKS5, each
+//!   with a password) carries every lookup and download connection, FFmpeg's included; a live
+//!   stream FFmpeg can't fetch through SOCKS fails instead of connecting directly; the password
+//!   is on no command line. Real yt-dlp and FFmpeg (from PATH outside Windows), local proxies.
 //!
 //! They need internet and download ~200 MB of tools the first time, so they are ignored by default:
 //!   DEVIDM_MEDIA_TEST_DIR=E:\scratch cargo test -p devidm-engine --test media_real -- --ignored --nocapture --test-threads=1
@@ -20,7 +24,7 @@ use devidm_engine::manager::ASSISTANT_SOURCE;
 use devidm_engine::media::{MediaSpec, SignIn, Tools};
 use devidm_engine::{mediatools, AddRequest, Manager, TaskStatus, TaskView};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -228,6 +232,20 @@ async fn hls_merge_pause_resume() {
     m.shutdown().await;
 }
 
+/// On Windows the managed tools (installed from the internet); elsewhere yt-dlp and FFmpeg from PATH.
+async fn setup_or_path() -> (Manager, Tools, PathBuf) {
+    if cfg!(windows) {
+        return setup().await;
+    }
+    let data = data_dir();
+    let out = data.join("downloads");
+    std::fs::create_dir_all(&out).unwrap();
+    let m = Manager::open(&data).unwrap();
+    let tools = m.media_tools();
+    assert!(tools.ready() && tools.ffmpeg.is_some(), "put yt-dlp and FFmpeg on PATH");
+    (m, tools, out)
+}
+
 /// Serves any `/<name>.mp4` as a small video file and records the `Cookie` header of every
 /// request ("" when there was none).
 fn serve_recording_cookies() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
@@ -260,17 +278,7 @@ fn serve_recording_cookies() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs yt-dlp (installed from the internet on Windows, from PATH elsewhere)"]
 async fn sign_in_reaches_only_its_own_site() {
-    let (m, out) = if cfg!(windows) {
-        let (m, _, out) = setup().await;
-        (m, out)
-    } else {
-        let data = data_dir();
-        let out = data.join("downloads");
-        std::fs::create_dir_all(&out).unwrap();
-        let m = Manager::open(&data).unwrap();
-        assert!(m.media_tools().ready(), "put yt-dlp on PATH");
-        (m, out)
-    };
+    let (m, _, out) = setup_or_path().await;
     let out = out.join("sign-in");
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
@@ -327,6 +335,314 @@ async fn sign_in_reaches_only_its_own_site() {
 
     s.media_sign_in = SignIn::Off;
     m.set_settings(s).unwrap();
+    m.shutdown().await;
+}
+
+// ---------------------------------------------------------------- proxy
+
+type Shared<T> = Arc<std::sync::Mutex<T>>;
+
+/// Copies both ways until either side closes.
+fn pipe(a: TcpStream, b: TcpStream) {
+    let (mut a2, mut b2) = (a.try_clone().unwrap(), b.try_clone().unwrap());
+    let t = std::thread::spawn(move || {
+        let (mut a, mut b) = (a, b);
+        let _ = std::io::copy(&mut a, &mut b);
+        let _ = b.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut b2, &mut a2);
+    let _ = a2.shutdown(Shutdown::Write);
+    let _ = t.join();
+}
+
+/// The site's side: serves the files in `dir` and records, for every connection, the client's port
+/// and the request line.
+fn serve_recording_ports(dir: PathBuf) -> (u16, Shared<Vec<(u16, String)>>) {
+    let seen: Shared<Vec<(u16, String)>> = Default::default();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let rec = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let (dir, rec) = (dir.clone(), rec.clone());
+            std::thread::spawn(move || {
+                let mut s = s;
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = req.lines().next().unwrap_or("").to_string();
+                rec.lock().unwrap().push((s.peer_addr().unwrap().port(), line.clone()));
+                let name = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+                let ok = !name.is_empty() && !name.contains(['/', '\\']) && !name.contains("..");
+                let reply = match ok.then(|| std::fs::read(dir.join(&name)).ok()).flatten() {
+                    Some(body) => {
+                        let ctype = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                        if !line.starts_with("HEAD ") {
+                            r.extend_from_slice(&body);
+                        }
+                        r
+                    }
+                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = s.write_all(&reply);
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// What the proxies did: the local port of every connection they opened to the site, the requests
+/// they carried, and how often they turned a client away for a missing or wrong password.
+#[derive(Default, Debug)]
+struct ProxyLog {
+    ports: Vec<u16>,
+    requests: Vec<String>,
+    refused: usize,
+}
+
+/// An HTTP proxy (absolute-form requests) that wants `devidm` / `s3cret`.
+fn http_proxy(log: Shared<ProxyLog>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in l.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut client = client;
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+                    if client.read(&mut b).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let mut lines = head.split("\r\n");
+                let first = lines.next().unwrap_or("").to_string();
+                let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+                let authorized = headers.iter().any(|h| h.to_ascii_lowercase().starts_with("proxy-authorization:") && h.ends_with("Basic ZGV2aWRtOnMzY3JldA=="));
+                if !authorized {
+                    log.lock().unwrap().refused += 1;
+                    let _ = client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                let mut parts = first.split_whitespace();
+                let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let Some(rest) = target.strip_prefix("http://") else {
+                    let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    log.lock().unwrap().requests.push(format!("UNSUPPORTED {first}"));
+                    return;
+                };
+                let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+                let Ok(mut site) = TcpStream::connect(host) else { return };
+                {
+                    let mut l = log.lock().unwrap();
+                    l.ports.push(site.local_addr().unwrap().port());
+                    l.requests.push(format!("{method} {path}"));
+                }
+                let mut fwd = format!("{method} {path} HTTP/1.1\r\n");
+                for h in &headers {
+                    let lower = h.to_ascii_lowercase();
+                    if !lower.starts_with("proxy-") && !lower.starts_with("connection:") {
+                        fwd.push_str(&format!("{h}\r\n"));
+                    }
+                }
+                fwd.push_str("Connection: close\r\n\r\n");
+                let _ = site.write_all(fwd.as_bytes());
+                let _ = std::io::copy(&mut site, &mut client);
+            });
+        }
+    });
+    port
+}
+
+/// A SOCKS5 proxy that wants `devidm` / `s3cret` (RFC 1929).
+fn socks5_proxy(log: Shared<ProxyLog>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in l.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut c = client;
+                let mut read = |n: usize| -> Option<Vec<u8>> {
+                    let mut v = vec![0u8; n];
+                    c.read_exact(&mut v).ok().map(|_| v)
+                };
+                let hello = read(2)?;
+                let methods = read(hello[1] as usize)?;
+                let mut c = c.try_clone().ok()?;
+                if !methods.contains(&2) {
+                    let _ = c.write_all(&[5, 0xFF]);
+                    log.lock().unwrap().refused += 1;
+                    return None;
+                }
+                c.write_all(&[5, 2]).ok()?;
+                let mut read = |n: usize| -> Option<Vec<u8>> {
+                    let mut v = vec![0u8; n];
+                    c.read_exact(&mut v).ok().map(|_| v)
+                };
+                let ulen = read(2)?[1] as usize;
+                let user = read(ulen)?;
+                let plen = read(1)?[0] as usize;
+                let pass = read(plen)?;
+                let mut c2 = c.try_clone().ok()?;
+                if user != b"devidm" || pass != b"s3cret" {
+                    let _ = c2.write_all(&[1, 1]);
+                    log.lock().unwrap().refused += 1;
+                    return None;
+                }
+                c2.write_all(&[1, 0]).ok()?;
+                let mut read = |n: usize| -> Option<Vec<u8>> {
+                    let mut v = vec![0u8; n];
+                    c2.read_exact(&mut v).ok().map(|_| v)
+                };
+                let req = read(4)?;
+                let host = match req[3] {
+                    1 => read(4)?.iter().map(|b| b.to_string()).collect::<Vec<_>>().join("."),
+                    3 => {
+                        let n = read(1)?[0] as usize;
+                        String::from_utf8_lossy(&read(n)?).to_string()
+                    }
+                    _ => return None,
+                };
+                let p = read(2)?;
+                let target = format!("{host}:{}", u16::from_be_bytes([p[0], p[1]]));
+                let mut c = c.try_clone().ok()?;
+                let site = TcpStream::connect(&target).ok()?;
+                {
+                    let mut l = log.lock().unwrap();
+                    l.ports.push(site.local_addr().unwrap().port());
+                    l.requests.push(format!("CONNECT {target}"));
+                }
+                c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).ok()?;
+                pipe(c, site);
+                Some(())
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yt-dlp and FFmpeg (installed from the internet on Windows, from PATH elsewhere)"]
+async fn proxy_carries_every_video_connection() {
+    let (m, tools, out) = setup_or_path().await;
+    let out = out.join("proxy");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+
+    // A short stream (video and audio in one), plus a "live" copy: the same playlist without its
+    // end, which yt-dlp hands to FFmpeg whatever the downloader setting.
+    let hls = data_dir().join("hls-proxy");
+    let _ = std::fs::remove_dir_all(&hls);
+    std::fs::create_dir_all(&hls).unwrap();
+    let st = std::process::Command::new(tools.ffmpeg.as_ref().unwrap())
+        .current_dir(&hls)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "6"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "50", "-c:a", "aac", "-b:a", "64k"])
+        .args(["-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_filename", "seg_%03d.ts", "vod.m3u8"])
+        .status()
+        .expect("run ffmpeg");
+    assert!(st.success(), "ffmpeg could not build the test stream");
+    let vod = std::fs::read_to_string(hls.join("vod.m3u8")).unwrap();
+    let live: String = vod.lines().filter(|l| !l.starts_with("#EXT-X-ENDLIST") && !l.starts_with("#EXT-X-PLAYLIST-TYPE")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(hls.join("live.m3u8"), live).unwrap();
+
+    let (site, seen) = serve_recording_ports(hls.clone());
+    let url = |name: &str| format!("http://127.0.0.1:{site}/{name}.m3u8");
+    let log: Shared<ProxyLog> = Default::default();
+    let http = http_proxy(log.clone());
+    let socks = socks5_proxy(log.clone());
+    let set_proxy = |p: Option<String>| {
+        let mut s = m.settings();
+        s.proxy = p;
+        m.set_settings(s).unwrap();
+    };
+    let video = |name: &str| m.add(AddRequest { url: url(name), dir: Some(out.clone()), media: Some(MediaSpec::default()), ..Default::default() }).unwrap();
+    let segments_fetched = || seen.lock().unwrap().iter().filter(|(_, l)| l.contains(".ts")).count();
+    // Every connection the site received was opened by one of the proxies.
+    let all_through_proxies = |what: &str| {
+        let ports = log.lock().unwrap().ports.clone();
+        let site_saw = seen.lock().unwrap().clone();
+        assert!(!site_saw.is_empty(), "{what}: the site was reached");
+        let direct: Vec<_> = site_saw.iter().filter(|(p, _)| !ports.contains(p)).collect();
+        assert!(direct.is_empty(), "{what}: connections went around the proxy: {direct:?}");
+    };
+
+    // 1. HTTP proxy with a password. yt-dlp inspects and downloads through it; FFmpeg records the
+    //    live stream through it too. (The container's own no_proxy lists 127.0.0.1: Devidm's
+    //    proxy must override that, as it does for ordinary downloads.)
+    set_proxy(Some(format!("http://devidm:s3cret@127.0.0.1:{http}")));
+    m.media_inspect(&url("vod"), false, Some("manual")).await.expect("inspect through the http proxy");
+    assert!(log.lock().unwrap().requests.iter().any(|r| r == "GET /vod.m3u8"), "inspection went through the proxy");
+    let id = video("vod");
+    let t = wait_for(&m, id, "download through the http proxy", Duration::from_secs(120), |t| t.status == TaskStatus::Completed).await;
+    println!("[http proxy] {:?}", t.path);
+    let before = segments_fetched();
+    let id = video("live");
+    let start = Instant::now();
+    while segments_fetched() == before {
+        let t = m.list().into_iter().find(|t| t.id == id).unwrap();
+        assert!(t.status != TaskStatus::Failed && start.elapsed() < Duration::from_secs(60), "FFmpeg recording through the http proxy: {:?}", t.error);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // yt-dlp and FFmpeg are both running now: the password is in neither command line.
+    #[cfg(target_os = "linux")]
+    {
+        let mut checked = 0;
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else { continue };
+            let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+            if cmd.contains(&format!("127.0.0.1:{site}/live.m3u8")) {
+                checked += 1;
+                assert!(!cmd.contains("s3cret") && !cmd.contains(&format!("127.0.0.1:{http}")), "proxy on a command line: {cmd}");
+            }
+        }
+        assert!(checked >= 2, "found yt-dlp and FFmpeg ({checked})");
+    }
+    m.remove(id, true);
+    // On Windows removing the task stops yt-dlp and the FFmpeg it started. Elsewhere (not supported
+    // yet) only yt-dlp is stopped, so the test stops its FFmpeg.
+    if !cfg!(windows) {
+        let _ = std::process::Command::new("pkill").args(["-KILL", "-f", &format!("127.0.0.1:{site}/live.m3u8")]).status();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    all_through_proxies("http proxy");
+    println!("[http proxy] {:?}", log.lock().unwrap());
+    assert!(log.lock().unwrap().requests.iter().any(|r| r.starts_with("GET /seg_")), "segments came through the proxy");
+
+    // 2. SOCKS5 proxy with a password. HLS stays in yt-dlp (on the proxy); FFmpeg can't use SOCKS,
+    //    so the live stream fails clearly instead of connecting directly.
+    set_proxy(Some(format!("socks5://devidm:s3cret@127.0.0.1:{socks}")));
+    let id = video("vod");
+    wait_for(&m, id, "download through the SOCKS proxy", Duration::from_secs(120), |t| t.status == TaskStatus::Completed).await;
+    let before = segments_fetched();
+    let id = video("live");
+    let t = wait_for(&m, id, "live stream refused", Duration::from_secs(60), |t| t.status == TaskStatus::Failed).await;
+    println!("[socks proxy] live stream: {:?}", t.error);
+    assert!(t.error.as_deref().unwrap_or("").contains("FFmpeg can't use a SOCKS"), "{:?}", t.error);
+    assert_eq!(segments_fetched(), before, "FFmpeg fetched nothing");
+    all_through_proxies("socks proxy");
+    assert!(log.lock().unwrap().requests.iter().any(|r| r.starts_with("CONNECT 127.0.0.1")));
+
+    // 3. A wrong password, and a proxy that isn't running: clear errors, and nothing reaches the site.
+    let reached = seen.lock().unwrap().len();
+    set_proxy(Some(format!("http://devidm:wrong@127.0.0.1:{http}")));
+    let e = m.media_inspect(&url("vod"), false, Some("manual")).await.expect_err("wrong password").to_string();
+    println!("[wrong password] {e}");
+    assert!(e.contains("user name and password") && !e.contains("wrong"), "{e}");
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    set_proxy(Some(format!("socks5://devidm:s3cret@127.0.0.1:{closed}")));
+    let e = m.media_inspect(&url("vod"), false, Some("manual")).await.expect_err("proxy down").to_string();
+    println!("[proxy down] {e}");
+    assert!(e.contains("couldn't connect through the proxy set in Settings › Network"), "{e}");
+    let late: Vec<_> = seen.lock().unwrap()[reached..].to_vec();
+    assert!(late.is_empty(), "nothing reached the site: {late:?}");
+
+    set_proxy(None);
     m.shutdown().await;
 }
 

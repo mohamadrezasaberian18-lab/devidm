@@ -306,6 +306,8 @@ impl Manager {
         s.connections_per_download = s.connections_per_download.clamp(1, 32);
         s.stall_timeout_secs = s.stall_timeout_secs.clamp(5, 600);
         s.media_sign_in.validate().map_err(EngineError::Media)?;
+        // The same check yt-dlp's downloads make, so a proxy they could not use is refused here.
+        media::Proxy::from_setting(s.proxy.as_deref()).map_err(EngineError::Media)?;
         let client = build_client(&s.client_options())?;
         *self.inner.client.write().unwrap() = client;
         self.inner.global.set_rate(s.speed_limit_kbps * 1024);
@@ -587,7 +589,8 @@ impl Manager {
                     let limit = [settings.speed_limit_kbps, e.rec.speed_limit_kbps.unwrap_or(0)].into_iter().filter(|v| *v > 0).min().unwrap_or(0);
                     let temp = e.rec.dir.join(format!(".devidm-media-{}", e.rec.id));
                     let sign_in = settings.sign_in_for(e.rec.source.as_deref());
-                    media_start.push((e.rec.id, spec, e.rec.url.clone(), e.rec.dir.clone(), temp, limit, e.rec.headers.clone(), sign_in, e.shared.clone(), token));
+                    let proxy = settings.proxy.clone();
+                    media_start.push((e.rec.id, spec, e.rec.url.clone(), e.rec.dir.clone(), temp, limit, e.rec.headers.clone(), sign_in, proxy, e.shared.clone(), token));
                     let _ = self.inner.events.send(Event::Changed { task: view(e) });
                     continue;
                 }
@@ -611,11 +614,11 @@ impl Manager {
                 st.was_busy = true;
             }
         }
-        for (id, spec, url, dir, temp, limit, headers, sign_in, shared, token) in media_start {
+        for (id, spec, url, dir, temp, limit, headers, sign_in, proxy, shared, token) in media_start {
             let m = self.clone();
             let tools = Tools::locate(&self.inner.data_dir);
             tokio::spawn(async move {
-                let res = media::run(&tools, &url, &spec, &dir, &temp, limit, &headers, &sign_in, shared.clone(), token).await;
+                let res = media::run(&tools, &url, &spec, &dir, &temp, limit, &headers, &sign_in, proxy.as_deref(), shared.clone(), token).await;
                 m.finish(id, &shared, res);
             });
         }
@@ -770,8 +773,9 @@ impl Manager {
     /// "cli", [`ASSISTANT_SOURCE`]…); it decides whether the video sign-in may be used.
     pub async fn media_inspect(&self, url: &str, playlist: bool, source: Option<&str>) -> crate::Result<media::MediaInfo> {
         let url = parse_url(url)?;
-        let sign_in = self.settings().sign_in_for(source);
-        media::inspect(&self.media_tools(), url.as_str(), playlist, &sign_in).await
+        let settings = self.settings();
+        let sign_in = settings.sign_in_for(source);
+        media::inspect(&self.media_tools(), url.as_str(), playlist, &sign_in, settings.proxy.as_deref()).await
     }
 
     /// List a Hugging Face repository and the choices it offers (nothing is downloaded).
@@ -909,5 +913,24 @@ mod tests {
         // Settings files written before this option existed still load, with sign-in off.
         let old: Settings = serde_json::from_str(r#"{"max_concurrent": 2}"#).unwrap();
         assert_eq!(old.media_sign_in, SignIn::Off);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_the_video_tools_cannot_use_is_not_saved() {
+        let dir = std::env::temp_dir().join(format!("devidm-proxy-setting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = super::Manager::open(&dir).unwrap();
+        let mut s = m.settings();
+        for bad in ["ftp://host:21", "http://host:8080 --exec calc", "http://host:8080/path"] {
+            s.proxy = Some(bad.into());
+            let e = m.set_settings(s.clone()).expect_err(bad).to_string();
+            assert!(e.contains("Settings › Network"), "{bad}: {e}");
+            assert_eq!(m.settings().proxy, None, "nothing saved");
+        }
+        s.proxy = Some("socks5://127.0.0.1".into());
+        m.set_settings(s).unwrap();
+        assert_eq!(m.settings().proxy.as_deref(), Some("socks5://127.0.0.1"));
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -156,6 +156,122 @@ impl SignIn {
     }
 }
 
+// ------------------------------------------------------------------------ proxy
+
+/// Proxy types Devidm accepts in Settings › Network.
+pub const PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
+/// What FFmpeg may open when it can't use the proxy: local files and in-memory data, no network.
+const FFMPEG_NO_NETWORK: &str = "ffmpeg_i:-protocol_whitelist file,crypto,data";
+
+/// Devidm's proxy (Settings › Network) as yt-dlp, and the FFmpeg it starts, receive it.
+///
+/// It goes into the child's environment (`http_proxy`, `https_proxy`, `all_proxy`), never on the
+/// command line as `--proxy`: other programs on the computer can read a command line, and the
+/// address may hold a user name and password. Blank leaves the environment alone, so yt-dlp
+/// follows the system proxy, as the rest of Devidm does.
+///
+/// FFmpeg can use only an `http://` proxy. With any other kind, HLS and DASH are downloaded by
+/// yt-dlp itself (`--downloader native`), and FFmpeg is not allowed onto the network at all: the
+/// few streams only FFmpeg can fetch (live streams) fail instead of going around the proxy.
+#[derive(Clone, Default, PartialEq)]
+pub struct Proxy(Option<String>);
+
+impl Proxy {
+    /// Reads the setting. Blank means the system proxy. A value Devidm can't use is an error, not
+    /// ignored: connecting without the proxy the user chose would be worse than not connecting.
+    pub fn from_setting(setting: Option<&str>) -> std::result::Result<Self, String> {
+        match setting.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Proxy(None)),
+            Some(s) => normalize_proxy(s).map(|url| Proxy(Some(url))),
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn ffmpeg_can_use(&self) -> bool {
+        self.0.as_deref().is_none_or(|url| url.starts_with("http://"))
+    }
+
+    /// Download options that keep every connection on the proxy.
+    fn push_args(&self, args: &mut Vec<String>) {
+        if !self.ffmpeg_can_use() {
+            push(args, &["--downloader", "native", "--downloader-args", FFMPEG_NO_NETWORK]);
+        }
+    }
+
+    /// Environment changes for yt-dlp: variables to set (`Some`) or remove (`None`). Both spellings
+    /// are set because FFmpeg reads only `http_proxy`, and an inherited `HTTPS_PROXY` must not win.
+    /// `no_proxy` is removed: Devidm's own downloads send everything through the proxy too.
+    fn env(&self) -> Vec<(&'static str, Option<&str>)> {
+        let Some(url) = self.0.as_deref() else { return Vec::new() };
+        let mut v: Vec<(&'static str, Option<&str>)> =
+            ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].into_iter().map(|k| (k, Some(url))).collect();
+        v.extend(["no_proxy", "NO_PROXY"].into_iter().map(|k| (k, None)));
+        v
+    }
+
+    /// Removes the proxy's password from a message, in case a tool ever repeats the address
+    /// (`name:password@host`, as written or percent-decoded).
+    fn scrub(&self, text: &str) -> String {
+        let Some(pass) = self.0.as_deref().and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.password().map(str::to_string)) else {
+            return text.to_string();
+        };
+        let decoded = percent_encoding::percent_decode_str(&pass).decode_utf8_lossy().into_owned();
+        text.replace(&format!(":{pass}@"), ":***@").replace(&format!(":{decoded}@"), ":***@")
+    }
+
+    fn apply(&self, c: &mut tokio::process::Command) {
+        for (k, v) in self.env() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+    }
+}
+
+/// Never prints the user name or password.
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.as_deref().and_then(|u| url::Url::parse(u).ok()) {
+            None => f.write_str("Proxy(system)"),
+            Some(u) => write!(f, "Proxy({}://{}{})", u.scheme(), u.host_str().unwrap_or(""), u.port().map(|p| format!(":{p}")).unwrap_or_default()),
+        }
+    }
+}
+
+/// Checks a proxy address and writes it out in full, read the way Devidm's own connections read
+/// it: `host:8080` means `http://host:8080`, and a SOCKS proxy without a port is on port 1080.
+/// Errors never repeat the address, which may hold a password.
+fn normalize_proxy(s: &str) -> std::result::Result<String, String> {
+    let shape = || "The proxy must look like http://host:8080 or socks5://host:1080 (Settings › Network).".to_string();
+    if s.len() > 2048 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(shape());
+    }
+    let mut url = match url::Url::parse(s) {
+        Ok(u) if u.has_host() => u,
+        // No scheme ("host:8080", "127.0.0.1:8080"): an http proxy.
+        Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => url::Url::parse(&format!("http://{s}")).map_err(|_| shape())?,
+        Err(_) => return Err(shape()),
+    };
+    if !PROXY_SCHEMES.contains(&url.scheme()) {
+        return Err(format!(
+            "Devidm can use http, https, socks4, socks4a, socks5 and socks5h proxies, not {}:// (Settings › Network).",
+            url.scheme()
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) || !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(shape());
+    }
+    if url.scheme().starts_with("socks") && url.port().is_none() {
+        let _ = url.set_port(Some(1080));
+    }
+    Ok(url[..url::Position::AfterPort].to_string())
+}
+
 // ------------------------------------------------------------------------ tools
 
 /// Where yt-dlp and FFmpeg were found.
@@ -234,6 +350,7 @@ pub fn build_args(
     limit_kbps: u64,
     headers: &[(String, String)],
     sign_in: &SignIn,
+    proxy: &Proxy,
 ) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     push(&mut a, &["--ignore-config", "--encoding", "utf-8", "--newline", "--no-colors", "--continue", "--windows-filenames", "--trim-filenames", "180"]);
@@ -243,6 +360,7 @@ pub fn build_args(
     a.push(path_file.display().to_string());
     runtime_args(tools, &mut a);
     sign_in.push_args(&mut a);
+    proxy.push_args(&mut a);
 
     a.push("-P".into());
     a.push(dir.display().to_string());
@@ -349,7 +467,14 @@ fn is_post_processing(line: &str) -> bool {
 
 /// Turn yt-dlp's last stderr lines into a clear error. DRM is reported plainly. Access checks are
 /// explained, never bypassed: the only remedy offered is the user's own sign-in.
-pub fn classify_failure(stderr: &[String], sign_in: &SignIn) -> EngineError {
+pub fn classify_failure(stderr: &[String], sign_in: &SignIn, proxy: &Proxy) -> EngineError {
+    // FFmpeg was kept off the network because it can't use this proxy (see [`Proxy`]). FFmpeg's
+    // own line says so; yt-dlp's ERROR line only says that FFmpeg failed.
+    if !proxy.ffmpeg_can_use() && stderr.iter().any(|l| l.contains("not on whitelist")) {
+        return EngineError::Media(
+            "Only FFmpeg can download this stream (live streams need it), and FFmpeg can't use a SOCKS or https:// proxy. Devidm stopped rather than connect around the proxy set in Settings › Network. An http:// proxy works for these streams.".into(),
+        );
+    }
     let errors: Vec<&String> = stderr.iter().filter(|l| l.contains("ERROR")).collect();
     let text = if errors.is_empty() { stderr.join(" ") } else { errors.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ") };
     let lower = text.to_ascii_lowercase();
@@ -365,6 +490,22 @@ pub fn classify_failure(stderr: &[String], sign_in: &SignIn) -> EngineError {
     }
     if lower.contains("netscape format") {
         return media("The cookies file is not a cookies.txt (Netscape format) file. Export it again and choose it in Settings › Video sign-in.".into());
+    }
+    // The proxy. Checked before DRM: these messages carry host names.
+    if lower.contains("proxy authentication required") || lower.contains("407") && lower.contains("proxy") {
+        return media(if proxy.is_set() {
+            "The proxy set in Settings › Network asks for a user name and password, or didn't accept them. Put them in the address, like http://name:password@host:8080.".into()
+        } else {
+            "This computer's proxy asks for a user name and password. Set the proxy with them in Settings › Network, like http://name:password@host:8080.".into()
+        });
+    }
+    // yt-dlp's own words and error names, never a bare "socks" (which could be in a page address).
+    if ["unable to connect to proxy", "proxyerror", "sockshttp", "socks4error", "socks5error"].iter().any(|w| lower.contains(w)) {
+        return media(if proxy.is_set() {
+            "Devidm couldn't connect through the proxy set in Settings › Network. Check that the proxy is running and its address is right, or clear it to use the system proxy.".into()
+        } else {
+            "Devidm couldn't connect through this computer's proxy. Check the proxy in the system settings, or set one in Settings › Network.".into()
+        });
     }
     if lower.contains("drm") {
         return EngineError::Drm;
@@ -401,7 +542,7 @@ pub fn classify_failure(stderr: &[String], sign_in: &SignIn) -> EngineError {
     if lower.contains("geo") && lower.contains("restrict") || lower.contains("not available in your country") {
         return EngineError::Media("This video is not available in your region.".into());
     }
-    let cleaned = text.replace("ERROR:", "").trim().to_string();
+    let cleaned = proxy.scrub(text.replace("ERROR:", "").trim());
     let msg = if cleaned.is_empty() { "yt-dlp stopped without saying why".to_string() } else { cleaned };
     EngineError::Media(msg.chars().take(600).collect())
 }
@@ -552,9 +693,11 @@ fn command(path: &Path) -> tokio::process::Command {
 }
 
 /// Ask yt-dlp what a link offers (without downloading anything).
-pub async fn inspect(tools: &Tools, url: &str, playlist: bool, sign_in: &SignIn) -> Result<MediaInfo> {
+/// `proxy` is the Settings › Network value (blank or `None`: the system proxy).
+pub async fn inspect(tools: &Tools, url: &str, playlist: bool, sign_in: &SignIn, proxy: Option<&str>) -> Result<MediaInfo> {
     let yt = tools.yt_dlp.as_ref().ok_or(EngineError::MediaToolsMissing)?;
     sign_in.validate().map_err(EngineError::Media)?;
+    let proxy = Proxy::from_setting(proxy).map_err(EngineError::Media)?;
     let mut args: Vec<String> = Vec::new();
     push(&mut args, &["--ignore-config", "--encoding", "utf-8", "--skip-download", "-J", "--no-warnings"]);
     runtime_args(tools, &mut args);
@@ -562,12 +705,14 @@ pub async fn inspect(tools: &Tools, url: &str, playlist: bool, sign_in: &SignIn)
     args.push(if playlist { "--flat-playlist" } else { "--no-playlist" }.into());
     args.push("--".into());
     args.push(url.to_string());
-    let out = tokio::time::timeout(Duration::from_secs(90), command(yt).args(&args).output())
+    let mut c = command(yt);
+    proxy.apply(&mut c);
+    let out = tokio::time::timeout(Duration::from_secs(90), c.args(&args).output())
         .await
         .map_err(|_| EngineError::Media("the site took too long to answer".into()))??;
     if !out.status.success() {
         let err: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().map(str::to_string).collect();
-        return Err(classify_failure(&err, sign_in));
+        return Err(classify_failure(&err, sign_in, &proxy));
     }
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| EngineError::Media(format!("unreadable answer from yt-dlp: {e}")))?;
     Ok(info_from(&v))
@@ -596,25 +741,29 @@ pub async fn run(
     limit_kbps: u64,
     headers: &[(String, String)],
     sign_in: &SignIn,
+    proxy: Option<&str>,
     shared: Arc<JobShared>,
     cancel: CancellationToken,
 ) -> Result<JobOutcome> {
     spec.validate().map_err(EngineError::Media)?;
     let yt = tools.yt_dlp.as_ref().ok_or(EngineError::MediaToolsMissing)?;
     sign_in.validate().map_err(EngineError::Media)?;
+    let proxy = Proxy::from_setting(proxy).map_err(EngineError::Media)?;
     tokio::fs::create_dir_all(dir).await?;
     let path_file = std::env::temp_dir().join(format!(
         "devidm-{}-{}.paths",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
-    let args = build_args(url, spec, dir, temp_dir, tools, &path_file, limit_kbps, headers, sign_in);
+    let args = build_args(url, spec, dir, temp_dir, tools, &path_file, limit_kbps, headers, sign_in, &proxy);
 
     shared.set_phase(Phase::Probing);
     if let Some(est) = spec.estimated_bytes {
         shared.total.store(est, std::sync::atomic::Ordering::Relaxed);
     }
-    let mut child = command(yt)
+    let mut c = command(yt);
+    proxy.apply(&mut c);
+    let mut child = c
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -678,7 +827,7 @@ pub async fn run(
     let _ = std::fs::remove_file(&path_file);
     if !status.success() {
         let t = tail.lock().unwrap().clone();
-        return Err(classify_failure(&t, sign_in));
+        return Err(classify_failure(&t, sign_in, &proxy));
     }
     let Some(first) = paths.first() else {
         return Err(EngineError::Media("yt-dlp finished but produced no file".into()));
@@ -722,7 +871,7 @@ mod tests {
     #[test]
     fn address_is_always_after_double_dash() {
         let spec = MediaSpec::default();
-        let a = build_args("--exec=calc", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off);
+        let a = build_args("--exec=calc", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off, &Proxy::default());
         let i = a.iter().position(|x| x == "--").unwrap();
         assert_eq!(a[i + 1], "--exec=calc");
         assert_eq!(i + 2, a.len(), "nothing may follow the address");
@@ -744,7 +893,7 @@ mod tests {
         };
         spec.validate().unwrap();
         let tools = Tools { ffmpeg: Some(PathBuf::from("C:/t/ffmpeg.exe")), ..Default::default() };
-        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &tools, Path::new("p.txt"), 512, &[("Referer".into(), "https://e.com/".into()), ("Cookie".into(), "secret=1".into())], &SignIn::Off);
+        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &tools, Path::new("p.txt"), 512, &[("Referer".into(), "https://e.com/".into()), ("Cookie".into(), "secret=1".into())], &SignIn::Off, &Proxy::default());
         let s = a.join(" ");
         assert!(s.contains("-f bv*[height<=1080]+ba/b[height<=1080]"));
         assert!(s.contains("--merge-output-format mkv"));
@@ -758,7 +907,7 @@ mod tests {
     #[test]
     fn audio_extraction_arguments() {
         let spec = MediaSpec { audio_only: Some("mp3".into()), ..Default::default() };
-        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off).join(" ");
+        let a = build_args("https://e.com/v", &spec, Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off, &Proxy::default()).join(" ");
         assert!(a.contains("-x --audio-format mp3"));
         assert!(!a.contains("--merge-output-format"));
     }
@@ -849,7 +998,7 @@ mod tests {
     }
 
     fn fail(line: &str, sign_in: &SignIn) -> String {
-        classify_failure(&[line.to_string()], sign_in).to_string()
+        classify_failure(&[line.to_string()], sign_in, &Proxy::default()).to_string()
     }
 
     const BOT: &str = "ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication.";
@@ -896,7 +1045,7 @@ mod tests {
 
     #[test]
     fn sign_in_reaches_yt_dlp_only_as_a_browser_name_or_a_path() {
-        let args = |si: &SignIn| build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], si);
+        let args = |si: &SignIn| build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], si, &Proxy::default());
         let off = args(&SignIn::Off);
         assert!(!off.iter().any(|a| a.starts_with("--cookies")), "off by default: {off:?}");
 
@@ -936,18 +1085,125 @@ mod tests {
         assert_eq!(SignIn::default(), SignIn::Off);
     }
 
+    fn proxy(s: &str) -> Proxy {
+        Proxy::from_setting(Some(s)).unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    #[test]
+    fn proxy_setting_is_checked_and_written_out_in_full() {
+        for blank in [None, Some(""), Some("   ")] {
+            assert!(!Proxy::from_setting(blank).unwrap().is_set(), "blank is the system proxy: {blank:?}");
+        }
+        for (given, full) in [
+            ("http://host:8080", "http://host:8080"),
+            ("HTTP://Proxy.Example:8080/", "http://proxy.example:8080"),
+            ("host:8080", "http://host:8080"),
+            ("127.0.0.1:3128", "http://127.0.0.1:3128"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            ("name:pa%40ss@host:8080", "http://name:pa%40ss@host:8080"),
+            ("https://proxy.example:8443", "https://proxy.example:8443"),
+            ("  socks5://10.0.0.1  ", "socks5://10.0.0.1:1080"),
+            ("socks5h://name:secret@host:9050", "socks5h://name:secret@host:9050"),
+            ("socks4a://host", "socks4a://host:1080"),
+        ] {
+            assert_eq!(proxy(given).0.as_deref(), Some(full), "{given}");
+        }
+        for bad in [
+            "ftp://host:21",
+            "http://host:8080 --exec calc",
+            "http://host:8080\n--exec=calc",
+            "http://host:8080/some/path",
+            "http://host:8080/?x=1",
+            "http://host:8080/#x",
+            "http://",
+            "socks5://",
+            "file:///etc/passwd",
+            "http://name:hunter2@host:8080/oops",
+        ] {
+            let e = Proxy::from_setting(Some(bad)).expect_err(bad);
+            assert!(e.contains("Settings › Network") && !e.contains("hunter2"), "{bad}: {e}");
+        }
+        assert!(Proxy::from_setting(Some("ftp://host:21")).unwrap_err().contains("not ftp://"));
+    }
+
+    #[test]
+    fn proxy_reaches_yt_dlp_only_through_its_environment() {
+        let p = proxy("http://name:s3cret@127.0.0.1:3128");
+        let a = build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off, &p);
+        assert!(!a.iter().any(|x| x.contains("s3cret") || x.contains("3128") || x.starts_with("--proxy")), "never on the command line: {a:?}");
+        assert_eq!(a[a.len() - 2], "--", "the address stays last");
+
+        let envs = |p: &Proxy| {
+            let mut c = tokio::process::Command::new("yt-dlp");
+            p.apply(&mut c);
+            c.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().to_lowercase(), v.map(|v| v.to_string_lossy().into_owned()))).collect::<Vec<_>>()
+        };
+        let set = envs(&p);
+        for k in ["http_proxy", "https_proxy", "all_proxy"] {
+            assert!(set.contains(&(k.into(), Some("http://name:s3cret@127.0.0.1:3128".into()))), "{k}: {set:?}");
+        }
+        assert!(set.contains(&("no_proxy".into(), None)), "no exceptions, as in Devidm's own downloads: {set:?}");
+        assert!(envs(&Proxy::default()).is_empty(), "blank leaves the environment alone (system proxy)");
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("s3cret") && !shown.contains("name") && shown.contains("127.0.0.1:3128"), "{shown}");
+    }
+
+    #[test]
+    fn ffmpeg_stays_off_the_network_when_it_cant_use_the_proxy() {
+        let args = |p: &Proxy| build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off, p);
+        for p in [Proxy::default(), proxy("http://host:8080")] {
+            assert!(!args(&p).iter().any(|a| a.starts_with("--downloader")), "FFmpeg can use {p:?}");
+        }
+        for p in [proxy("socks5://host:1080"), proxy("socks4://host"), proxy("https://host:8443")] {
+            let a = args(&p);
+            let i = a.iter().position(|x| x == "--downloader").unwrap_or_else(|| panic!("{p:?}: {a:?}"));
+            assert_eq!(a[i + 1], "native", "HLS and DASH stay in yt-dlp, on the proxy");
+            let j = a.iter().position(|x| x == "--downloader-args").unwrap();
+            assert_eq!(a[j + 1], "ffmpeg_i:-protocol_whitelist file,crypto,data");
+            assert!(j < a.iter().position(|x| x == "--").unwrap());
+        }
+    }
+
+    #[test]
+    fn proxy_failures_are_explained_without_the_password() {
+        let socks = proxy("socks5://name:s3cret@host:1080");
+        let http = proxy("http://name:pa%40ss@host:8080");
+        let fail = |lines: &[&str], p: &Proxy| classify_failure(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), &SignIn::Off, p).to_string();
+
+        let blocked = ["[https @ 0x5581] Protocol 'https' not on whitelist 'file,crypto,data'!", "ERROR: ffmpeg exited with code 1"];
+        assert!(fail(&blocked, &socks).contains("FFmpeg can't use a SOCKS or https:// proxy"));
+        assert!(!fail(&blocked, &http).contains("FFmpeg can't use"), "an http proxy is not the reason");
+
+        let refused = "ERROR: [generic] x: Unable to download webpage: ('Unable to connect to proxy', NewConnectionError(\"HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused\")) (caused by ProxyError('...'))";
+        assert!(fail(&[refused], &http).contains("couldn't connect through the proxy set in Settings › Network"));
+        assert!(fail(&[refused], &Proxy::default()).contains("this computer's proxy"));
+        let socks_down = "ERROR: [generic] x: Unable to download webpage: SocksHTTPConnection(host='127.0.0.1', port=8): Failed to establish a new connection: [Errno 111] Connection refused (caused by TransportError(\"...\"))";
+        assert!(fail(&[socks_down], &socks).contains("couldn't connect through the proxy"));
+        let auth = "ERROR: [generic] x: Unable to download webpage: ('Unable to connect to proxy', OSError('Tunnel connection failed: 407 Proxy Authentication Required')) (caused by ProxyError(...))";
+        assert!(fail(&[auth], &http).contains("asks for a user name and password"));
+
+        let not_proxy = fail(&["ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found https://shop.example/wool-socks-error"], &socks);
+        assert!(!not_proxy.contains("proxy"), "a page about socks is not a proxy failure: {not_proxy}");
+
+        let leaked = fail(&["ERROR: something went wrong with http://name:s3cret@host:1080"], &socks);
+        assert!(!leaked.contains("s3cret") && leaked.contains("http://name:***@host:1080"), "{leaked}");
+        assert!(!fail(&["ERROR: odd: name:pa@ss@host"], &http).contains("pa@ss"), "decoded password removed too");
+        let short = proxy("http://name:a@host:8080");
+        assert!(fail(&["ERROR: a bad answer"], &short).contains("a bad answer"), "other words are left alone");
+    }
+
     #[test]
     fn output_is_forced_to_utf8() {
-        let a = build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off);
+        let a = build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &SignIn::Off, &Proxy::default());
         let i = a.iter().position(|x| x == "--encoding").unwrap();
         assert_eq!(a[i + 1], "utf-8");
     }
 
     #[test]
     fn failures_are_explained_and_drm_is_refused() {
-        let drm = classify_failure(&["ERROR: [youtube] abc: This video is DRM protected".to_string()], &SignIn::Off);
+        let drm = classify_failure(&["ERROR: [youtube] abc: This video is DRM protected".to_string()], &SignIn::Off, &Proxy::default());
         assert!(matches!(drm, EngineError::Drm));
-        let other = classify_failure(&["WARNING: x".into(), "ERROR: [generic] Unsupported URL: https://e.com".into()], &SignIn::Off);
+        let other = classify_failure(&["WARNING: x".into(), "ERROR: [generic] Unsupported URL: https://e.com".into()], &SignIn::Off, &Proxy::default());
         assert!(other.to_string().contains("Unsupported URL"));
         assert_eq!(other.code(), "media");
     }

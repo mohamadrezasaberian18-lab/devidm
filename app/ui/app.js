@@ -753,7 +753,7 @@ async function saveSettings() {
     after_completion: $("#after-completion").value,
     schedule: { enabled: $("#s-sched").checked, start: $("#s-sched-start").value || "02:00", stop: $("#s-sched-stop").value || "" },
   };
-  await call("save_settings", { engine, app });
+  try { await call("save_settings", { engine, app }); } catch { return; } // `call` showed why
   await loadSettings();
   toast("Settings saved");
 }
