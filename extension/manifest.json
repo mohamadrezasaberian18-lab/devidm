@@ -9,7 +9,8 @@
     "contextMenus",
     "nativeMessaging",
     "storage",
-    "cookies"
+    "cookies",
+    "alarms"
   ],
   "host_permissions": [
     "http://*/*",

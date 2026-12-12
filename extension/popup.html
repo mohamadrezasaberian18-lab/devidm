@@ -13,6 +13,10 @@
   <label class="field"><span>Only files larger than (KB, 0 = all)</span><input type="number" min="0" id="minSize" /></label>
   <label class="field"><span>Only these types (blank = all)</span><input type="text" id="types" placeholder="zip, iso, mp4, exe" /></label>
   <label class="field"><span>Never capture on these sites</span><textarea id="excluded" rows="3" placeholder="one site per line, e.g. drive.google.com"></textarea></label>
+  <section class="share">
+    <label class="row"><span>Share my YouTube sign-in<small>Answers YouTube’s “confirm you’re not a bot” with your account when Devidm downloads a video</small></span><input type="checkbox" class="switch" id="shareSignIn" /></label>
+    <p class="hint" id="signInState"></p>
+  </section>
   <div class="buttons"><button id="open">Open Devidm</button><button id="retry" class="ghost">Reconnect</button></div>
   <p class="hint" id="hint"></p>
   <script src="popup.js"></script>

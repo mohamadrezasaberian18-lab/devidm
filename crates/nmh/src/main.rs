@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 const MAX_MSG: usize = 1024 * 1024;
 const APP_ID: &str = "app.devidm.desktop";
 /// Commands the extension may send. Everything else is rejected here, before the app.
-const ALLOWED: &[&str] = &["ping", "add", "show"];
+const ALLOWED: &[&str] = &["ping", "add", "show", "sign_in", "forget_sign_in"];
+/// Commands that start the app when it isn't running. Status checks and the shared sign-in (which
+/// the extension refreshes in the background) never do.
+const LAUNCHES: &[&str] = &["add", "show"];
 
 fn read_msg(r: &mut impl Read) -> io::Result<Option<Value>> {
     let mut len = [0u8; 4];
@@ -86,8 +89,7 @@ fn forward(mut msg: Value, token: &str) -> Value {
         return json!({"ok": false, "error": "unknown command"});
     }
     msg["token"] = json!(token);
-    // Never launch the app just because the extension checks status.
-    let pipe = match open_pipe(cmd != "ping") {
+    let pipe = match open_pipe(LAUNCHES.contains(&cmd.as_str())) {
         Ok(p) => p,
         Err(_) => return json!({"ok": false, "error": "Devidm is not running"}),
     };
@@ -158,5 +160,16 @@ mod tests {
     fn rejects_unknown_command() {
         let v = forward(json!({"cmd": "delete_everything"}), "t");
         assert_eq!(v["ok"], false);
+        // The control channel (CLI and MCP server) is never reachable from the browser.
+        let v = forward(json!({"cmd": "ctl", "op": "settings"}), "t");
+        assert_eq!(v["error"], "unknown command");
+    }
+
+    #[test]
+    fn only_downloads_and_show_start_the_app() {
+        assert!(LAUNCHES.iter().all(|c| ALLOWED.contains(c)));
+        for quiet in ["ping", "sign_in", "forget_sign_in"] {
+            assert!(ALLOWED.contains(&quiet) && !LAUNCHES.contains(&quiet), "{quiet}");
+        }
     }
 }

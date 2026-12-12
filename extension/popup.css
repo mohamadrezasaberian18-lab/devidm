@@ -20,3 +20,8 @@ input[type=text], input[type=number], textarea { font: inherit; color: var(--t);
 button { flex: 1; font: 600 12.5px inherit; font-family: inherit; height: 32px; border-radius: 8px; border: 0; background: var(--t); color: var(--bg); cursor: pointer; }
 button.ghost { background: transparent; color: var(--t); border: 1px solid var(--line); font-weight: 500; }
 .hint { color: var(--t2); font-size: 11.5px; margin: 10px 0 0; }
+.row span small { display: block; margin-top: 2px; font-size: 11px; color: var(--t2); max-width: 215px; }
+.share { margin: 4px 0 12px; }
+.share .row { margin-bottom: 0; gap: 10px; }
+.share .hint { margin-top: 8px; }
+.hint.bad { color: var(--t); }

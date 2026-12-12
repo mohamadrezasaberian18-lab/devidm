@@ -130,11 +130,13 @@
             <div class="field"><label for="s-signin">Use the sign-in from</label>
               <select id="s-signin">
                 <option value="off">Nowhere (don’t sign in)</option>
+                <option value="extension">Chrome, Edge, Brave or Opera (Devidm extension)</option>
                 <option value="firefox">Firefox</option>
                 <option value="file">A cookies.txt file</option>
               </select></div>
             <div class="field hidden" id="s-cookies-field"><label for="s-cookies">Cookies file (cookies.txt, Netscape format)</label><div class="row"><input id="s-cookies" type="text" spellcheck="false" placeholder="Full path to the exported file" /><button class="ghost" id="s-cookies-pick">Browse</button></div></div>
             <p class="fine" id="s-signin-note"></p>
+            <p class="fine status hidden" id="s-signin-status" role="status"></p>
             <p class="fine">Only the site a video comes from receives its own sign-in. Downloads started by an AI assistant (Devidm’s MCP server) never use it. Sites can restrict accounts used with download tools, so a secondary account is a sensible choice.</p>
           </div>
           <div class="card" id="tools-card">

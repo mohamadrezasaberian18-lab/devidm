@@ -32,6 +32,9 @@ pub struct IpcRequest {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub browser: Option<String>,
+    /// For `cmd: "sign_in"`: the YouTube cookies the extension shares (see `media::SharedCookie`).
+    #[serde(default)]
+    pub site_cookies: Option<serde_json::Value>,
     /// For `cmd: "ctl"`: the control operation and its arguments (see `devidm_engine::control`).
     #[serde(default)]
     pub op: Option<String>,

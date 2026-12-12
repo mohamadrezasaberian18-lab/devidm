@@ -80,14 +80,29 @@ impl Settings {
         }
     }
 
-    /// The video sign-in a request from `source` may use.
-    fn sign_in_for(&self, source: Option<&str>) -> SignIn {
-        if source == Some(ASSISTANT_SOURCE) {
-            SignIn::Off
-        } else {
-            self.media_sign_in.clone()
+    /// The video sign-in a request from `source` may use. The extension's shared sign-in is the
+    /// file kept under `data_dir`.
+    fn sign_in_for(&self, source: Option<&str>, data_dir: &Path) -> SignIn {
+        match &self.media_sign_in {
+            _ if source == Some(ASSISTANT_SOURCE) => SignIn::Off,
+            SignIn::Extension { .. } => SignIn::Extension { file: media::shared_cookies_file(data_dir) },
+            other => other.clone(),
         }
     }
+}
+
+/// What the app holds of the sign-in the Devidm extension shared (never the cookies themselves).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SharedSignIn {
+    /// "chrome", "edge", "brave", "opera", "firefox" or "browser".
+    pub browser: String,
+    /// Seconds since 1970.
+    pub updated_at: u64,
+    pub cookies: usize,
+}
+
+fn shared_sign_in_meta(data_dir: &Path) -> PathBuf {
+    data_dir.join("sign-in").join("extension.json")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +320,10 @@ impl Manager {
         s.max_concurrent = s.max_concurrent.clamp(1, 32);
         s.connections_per_download = s.connections_per_download.clamp(1, 32);
         s.stall_timeout_secs = s.stall_timeout_secs.clamp(5, 600);
+        s.media_sign_in = match s.media_sign_in {
+            SignIn::Extension { .. } => SignIn::Extension { file: PathBuf::new() }, // never a path from outside
+            other => other,
+        };
         s.media_sign_in.validate().map_err(EngineError::Media)?;
         // The same check yt-dlp's downloads make, so a proxy they could not use is refused here.
         media::Proxy::from_setting(s.proxy.as_deref()).map_err(EngineError::Media)?;
@@ -313,9 +332,57 @@ impl Manager {
         self.inner.global.set_rate(s.speed_limit_kbps * 1024);
         let bytes = serde_json::to_vec_pretty(&s).expect("serialize settings");
         atomic_write(&self.inner.data_dir.join("settings.json"), &bytes)?;
+        let uses_shared = matches!(s.media_sign_in, SignIn::Extension { .. });
         *self.inner.settings.write().unwrap() = s;
+        if !uses_shared {
+            // Chosen something else: the app no longer keeps what the extension shared.
+            self.forget_shared_sign_in();
+        }
         self.pump();
         Ok(())
+    }
+
+    /// Keep the sign-in the Devidm extension shares (`browser` is where it came from). Accepted only
+    /// while Settings › Video sign-in is set to use it; refusals are written for the extension's
+    /// popup. Cookies that show no signed-in account replace nothing and delete the copy kept, so
+    /// signing out in the browser signs Devidm out too.
+    pub fn store_shared_sign_in(&self, browser: &str, cookies: &[media::SharedCookie]) -> std::result::Result<SharedSignIn, String> {
+        if !matches!(self.settings().media_sign_in, SignIn::Extension { .. }) {
+            return Err("Devidm isn't set to use it yet. In Devidm, open Settings › Video sign-in and choose “Chrome, Edge, Brave or Opera”.".into());
+        }
+        let text = media::netscape_cookies(cookies)?;
+        if !media::signed_in(cookies) {
+            self.forget_shared_sign_in();
+            return Err("This browser isn't signed in to YouTube. Sign in at youtube.com, then open the Devidm extension again.".into());
+        }
+        let browser = if !browser.is_empty() && browser.len() <= 20 && browser.chars().all(|c| c.is_ascii_lowercase()) { browser } else { "browser" };
+        let info = SharedSignIn {
+            browser: browser.to_string(),
+            updated_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            cookies: text.lines().filter(|l| !l.is_empty() && (!l.starts_with('#') || l.starts_with("#HttpOnly_"))).count(),
+        };
+        let file = media::shared_cookies_file(&self.inner.data_dir);
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(file.parent().expect("sign-in folder"))?;
+            atomic_write(&file, text.as_bytes())?;
+            atomic_write(&shared_sign_in_meta(&self.inner.data_dir), &serde_json::to_vec_pretty(&info).expect("serialize"))
+        };
+        write().map_err(|e| format!("Devidm couldn't save the sign-in: {e}"))?;
+        Ok(info)
+    }
+
+    /// Delete the sign-in the extension shared, if the app has one.
+    pub fn forget_shared_sign_in(&self) {
+        let _ = std::fs::remove_file(media::shared_cookies_file(&self.inner.data_dir));
+        let _ = std::fs::remove_file(shared_sign_in_meta(&self.inner.data_dir));
+    }
+
+    /// Where the sign-in shared by the extension came from and when, if the app has one.
+    pub fn shared_sign_in(&self) -> Option<SharedSignIn> {
+        if !media::shared_cookies_file(&self.inner.data_dir).is_file() {
+            return None;
+        }
+        std::fs::read(shared_sign_in_meta(&self.inner.data_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok())
     }
 
     pub fn add(&self, req: AddRequest) -> crate::Result<u64> {
@@ -588,7 +655,7 @@ impl Manager {
                 if let Some(spec) = e.rec.media.clone() {
                     let limit = [settings.speed_limit_kbps, e.rec.speed_limit_kbps.unwrap_or(0)].into_iter().filter(|v| *v > 0).min().unwrap_or(0);
                     let temp = e.rec.dir.join(format!(".devidm-media-{}", e.rec.id));
-                    let sign_in = settings.sign_in_for(e.rec.source.as_deref());
+                    let sign_in = settings.sign_in_for(e.rec.source.as_deref(), &self.inner.data_dir);
                     let proxy = settings.proxy.clone();
                     media_start.push((e.rec.id, spec, e.rec.url.clone(), e.rec.dir.clone(), temp, limit, e.rec.headers.clone(), sign_in, proxy, e.shared.clone(), token));
                     let _ = self.inner.events.send(Event::Changed { task: view(e) });
@@ -774,7 +841,7 @@ impl Manager {
     pub async fn media_inspect(&self, url: &str, playlist: bool, source: Option<&str>) -> crate::Result<media::MediaInfo> {
         let url = parse_url(url)?;
         let settings = self.settings();
-        let sign_in = settings.sign_in_for(source);
+        let sign_in = settings.sign_in_for(source, &self.inner.data_dir);
         media::inspect(&self.media_tools(), url.as_str(), playlist, &sign_in, settings.proxy.as_deref()).await
     }
 
@@ -904,12 +971,16 @@ mod tests {
     fn assistant_requests_never_use_the_video_sign_in() {
         use super::{Settings, SignIn, ASSISTANT_SOURCE};
         let firefox = SignIn::Browser { browser: "firefox".into() };
+        let data = std::path::Path::new("/data");
         let s = Settings { media_sign_in: firefox.clone(), ..Default::default() };
-        assert_eq!(s.sign_in_for(Some(ASSISTANT_SOURCE)), SignIn::Off);
+        assert_eq!(s.sign_in_for(Some(ASSISTANT_SOURCE), data), SignIn::Off);
         for source in [None, Some("manual"), Some("clipboard"), Some("cli"), Some("chrome")] {
-            assert_eq!(s.sign_in_for(source), firefox, "{source:?}");
+            assert_eq!(s.sign_in_for(source, data), firefox, "{source:?}");
         }
-        assert_eq!(Settings::default().sign_in_for(Some("manual")), SignIn::Off, "off unless turned on");
+        assert_eq!(Settings::default().sign_in_for(Some("manual"), data), SignIn::Off, "off unless turned on");
+        let shared = Settings { media_sign_in: SignIn::Extension { file: Default::default() }, ..Default::default() };
+        assert_eq!(shared.sign_in_for(Some(ASSISTANT_SOURCE), data), SignIn::Off);
+        assert_eq!(shared.sign_in_for(Some("manual"), data), SignIn::Extension { file: crate::media::shared_cookies_file(data) });
         // Settings files written before this option existed still load, with sign-in off.
         let old: Settings = serde_json::from_str(r#"{"max_concurrent": 2}"#).unwrap();
         assert_eq!(old.media_sign_in, SignIn::Off);
@@ -930,6 +1001,69 @@ mod tests {
         s.proxy = Some("socks5://127.0.0.1".into());
         m.set_settings(s).unwrap();
         assert_eq!(m.settings().proxy.as_deref(), Some("socks5://127.0.0.1"));
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cookie(domain: &str, name: &str, value: &str) -> crate::media::SharedCookie {
+        crate::media::SharedCookie {
+            domain: domain.into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            http_only: false,
+            expires: Some(1_900_000_000.0),
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_extension_sign_in_is_kept_only_while_chosen_and_signed_in() {
+        use super::SignIn;
+        let dir = std::env::temp_dir().join(format!("devidm-shared-sign-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = super::Manager::open(&dir).unwrap();
+        let file = crate::media::shared_cookies_file(&dir);
+        let signed_in = [cookie(".youtube.com", "SAPISID", "abc/def"), cookie(".youtube.com", "PREF", "f6=4")];
+
+        // Not chosen in Settings: nothing is written.
+        let e = m.store_shared_sign_in("chrome", &signed_in).unwrap_err();
+        assert!(e.contains("Settings › Video sign-in"), "{e}");
+        assert!(!file.exists() && m.shared_sign_in().is_none());
+
+        // Chosen, before anything was shared: saved, and a download explains what is missing.
+        let mut s = m.settings();
+        s.media_sign_in = SignIn::Extension { file: "C:/somewhere/else.txt".into() };
+        m.set_settings(s.clone()).unwrap();
+        assert_eq!(m.settings().media_sign_in, SignIn::Extension { file: Default::default() }, "a path from outside is never kept");
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(saved.contains(r#""kind": "extension""#) && !saved.contains("else.txt"), "{saved}");
+        let used = m.settings().sign_in_for(Some("manual"), &dir);
+        assert!(used.validate().unwrap_err().contains("Share my YouTube sign-in"));
+
+        let info = m.store_shared_sign_in("edge", &signed_in).unwrap();
+        assert_eq!((info.browser.as_str(), info.cookies), ("edge", 2));
+        assert_eq!(m.shared_sign_in(), Some(info));
+        assert!(used.validate().is_ok());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\tSAPISID\tabc/def\n"));
+        assert_eq!(m.store_shared_sign_in("Edge <b>", &signed_in).unwrap().browser, "browser", "names are not taken as given");
+
+        // Cookies for another site are refused and leave the kept sign-in alone.
+        let e = m.store_shared_sign_in("chrome", &[cookie(".google.com", "SAPISID", "x")]).unwrap_err();
+        assert!(e.contains("other than YouTube"), "{e}");
+        assert!(file.exists());
+
+        // Signed out in the browser: Devidm forgets the sign-in too.
+        let e = m.store_shared_sign_in("chrome", &[cookie(".youtube.com", "PREF", "f6=4")]).unwrap_err();
+        assert!(e.contains("isn't signed in"), "{e}");
+        assert!(!file.exists() && m.shared_sign_in().is_none());
+
+        // Choosing something else deletes it.
+        m.store_shared_sign_in("chrome", &signed_in).unwrap();
+        s.media_sign_in = SignIn::Off;
+        m.set_settings(s).unwrap();
+        assert!(!file.exists() && m.shared_sign_in().is_none());
         m.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

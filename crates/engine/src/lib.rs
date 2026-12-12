@@ -21,7 +21,7 @@ pub mod probe;
 pub use error::{EngineError, Result};
 pub use job::{JobConfig, JobOutcome, JobShared, Phase, Segment};
 pub use limiter::RateLimiter;
-pub use manager::{AddRequest, Event, Manager, Settings, TaskDetail, TaskStatus, TaskView};
+pub use manager::{AddRequest, Event, Manager, Settings, SharedSignIn, TaskDetail, TaskStatus, TaskView};
 
 use std::time::Duration;
 

@@ -99,6 +99,14 @@ pub enum SignIn {
     Browser { browser: String },
     /// A Netscape-format cookies file the user exported (`--cookies`).
     CookiesFile { path: PathBuf },
+    /// The sign-in a browser shares through the Devidm extension: the way to use Chrome, Edge,
+    /// Brave or Opera, which encrypt their cookies so that other programs can't read them. The app
+    /// keeps what the extension sends in its data folder (see [`shared_cookies_file`]); `file` is
+    /// filled in just before use and is never saved with the settings.
+    Extension {
+        #[serde(skip)]
+        file: PathBuf,
+    },
 }
 
 impl SignIn {
@@ -121,6 +129,13 @@ impl SignIn {
                 path.display()
             )),
             SignIn::CookiesFile { .. } => Ok(()),
+            // The choice itself, as saved. Nothing may have been shared yet.
+            SignIn::Extension { file } if file.as_os_str().is_empty() => Ok(()),
+            SignIn::Extension { file } if !file.is_file() => Err(
+                "Video sign-in: Devidm hasn't received a sign-in from the Devidm browser extension yet. In the browser you watch videos in, open the Devidm extension and turn on “Share my YouTube sign-in”."
+                    .into(),
+            ),
+            SignIn::Extension { .. } => Ok(()),
         }
     }
 
@@ -138,6 +153,7 @@ impl SignIn {
                 }
             },
             SignIn::CookiesFile { .. } => "your cookies file".into(),
+            SignIn::Extension { .. } => "the Devidm extension".into(),
         }
     }
 
@@ -148,12 +164,98 @@ impl SignIn {
                 args.push("--cookies-from-browser".into());
                 args.push(browser.clone());
             }
-            SignIn::CookiesFile { path } => {
+            SignIn::CookiesFile { path } | SignIn::Extension { file: path } => {
                 args.push("--cookies".into());
                 args.push(path.display().to_string());
             }
         }
     }
+}
+
+// ------------------------------------------------------------------------ shared sign-in
+
+/// Sites whose sign-in the Devidm extension shares, and the only ones the app accepts cookies for.
+pub const SHARED_SIGN_IN_SITES: &[&str] = &["youtube.com"];
+
+/// Cookies the site sets only for a signed-in account (yt-dlp looks for the same ones).
+const SIGNED_IN_COOKIES: &[&str] = &["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
+
+const MAX_SHARED_COOKIES: usize = 300;
+
+/// Where the app keeps the sign-in shared by the extension, under its data folder.
+pub fn shared_cookies_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("sign-in").join("extension-cookies.txt")
+}
+
+/// One cookie as the extension reads it from the browser (`cookies.getAll`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct SharedCookie {
+    pub domain: String,
+    /// Sent only to `domain` itself, not to its subdomains.
+    #[serde(default)]
+    pub host_only: bool,
+    #[serde(default = "root_path")]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    /// Seconds since 1970; `None` for a cookie that ends with the browser session.
+    #[serde(default)]
+    pub expires: Option<f64>,
+    pub name: String,
+    pub value: String,
+}
+
+fn root_path() -> String {
+    "/".into()
+}
+
+/// Whether these cookies belong to a signed-in account.
+pub fn signed_in(cookies: &[SharedCookie]) -> bool {
+    cookies.iter().any(|c| SIGNED_IN_COOKIES.contains(&c.name.as_str()) && !c.value.is_empty())
+}
+
+/// Write cookies shared by the extension as a Netscape cookies file for yt-dlp (`--cookies`).
+///
+/// Only [`SHARED_SIGN_IN_SITES`] are accepted: a cookie for any other site refuses the whole set.
+/// Each cookie becomes one tab-separated line, so one with a tab, line break or other control
+/// character in it (which could add lines of its own) is left out, as is one yt-dlp couldn't read.
+pub fn netscape_cookies(cookies: &[SharedCookie]) -> std::result::Result<String, String> {
+    if cookies.len() > MAX_SHARED_COOKIES {
+        return Err("The browser sent more cookies than a sign-in has.".into());
+    }
+    let clean = |s: &str, max: usize| s.len() <= max && !s.chars().any(|c| c.is_control());
+    let mut out = String::from(
+        "# Netscape HTTP Cookie File\n# Your YouTube sign-in, shared by the Devidm browser extension. Whoever has this file is signed in as you.\n\n",
+    );
+    let mut written = 0;
+    for c in cookies {
+        let host = c.domain.trim_start_matches('.').to_ascii_lowercase();
+        let allowed = SHARED_SIGN_IN_SITES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")));
+        if !allowed || !host.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-') || host.contains("..") {
+            return Err("The browser sent cookies for a site other than YouTube, so Devidm kept none of them.".into());
+        }
+        let name_ok = !c.name.is_empty() && clean(&c.name, 256) && !c.name.contains(['=', ';', ' ']);
+        let value_ok = clean(&c.value, 4096) && !c.value.contains(';');
+        let path_ok = c.path.starts_with('/') && clean(&c.path, 1024) && !c.path.contains(' ');
+        let expires = match c.expires {
+            None => Some(0), // ends with the session
+            Some(t) if t.is_finite() && t > 0.0 => Some(t.min(253_402_300_799.0) as u64), // the year 9999 at most
+            Some(_) => None,
+        };
+        let (true, true, true, Some(expires)) = (name_ok, value_ok, path_ok, expires) else { continue };
+        // A cookie for subdomains too is written with a leading dot and TRUE; yt-dlp checks both agree.
+        let (domain, subdomains) = if c.host_only { (host, "FALSE") } else { (format!(".{host}"), "TRUE") };
+        let flag = |b: bool| if b { "TRUE" } else { "FALSE" };
+        let http_only = if c.http_only { "#HttpOnly_" } else { "" };
+        out.push_str(&format!("{http_only}{domain}\t{subdomains}\t{}\t{}\t{expires}\t{}\t{}\n", c.path, flag(c.secure), c.name, c.value));
+        written += 1;
+    }
+    if written == 0 {
+        return Err("The browser sent no YouTube cookies. Open youtube.com and sign in there first.".into());
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------ proxy
@@ -486,7 +588,7 @@ pub fn classify_failure(stderr: &[String], sign_in: &SignIn, proxy: &Proxy) -> E
         return media(format!("Devidm couldn't find a {from} sign-in on this computer. Open {from}, sign in to the site, close {from} once, then try again (Settings › Video sign-in)."));
     }
     if lower.contains("cookie database") || lower.contains("cookies database") || lower.contains("dpapi") || lower.contains("decrypt") && lower.contains("cookie") {
-        return media(format!("Devidm couldn't read the sign-in from {from}. Chrome, Edge and Brave lock and encrypt their sign-ins so other programs can't read them. Use Firefox or a cookies file instead (Settings › Video sign-in)."));
+        return media(format!("Devidm couldn't read the sign-in from {from}. Chrome, Edge and Brave lock and encrypt their sign-ins so other programs can't read them. Choose “Chrome, Edge, Brave or Opera”, which works through the Devidm extension, or Firefox or a cookies file (Settings › Video sign-in)."));
     }
     if lower.contains("netscape format") {
         return media("The cookies file is not a cookies.txt (Netscape format) file. Export it again and choose it in Settings › Video sign-in.".into());
@@ -515,6 +617,7 @@ pub fn classify_failure(stderr: &[String], sign_in: &SignIn, proxy: &Proxy) -> E
         return media(if sign_in.is_on() {
             let fix = match sign_in {
                 SignIn::CookiesFile { .. } => "Sites expire exported sign-ins: export a fresh cookies file.".to_string(),
+                SignIn::Extension { .. } => "The extension shares only your YouTube sign-in. For YouTube, check that you are signed in there in your browser and that “Share my YouTube sign-in” is on; opening the extension sends Devidm a fresh copy.".to_string(),
                 _ => format!("Check that you are signed in to the site in {from} (if you just signed in, close {from} once so the sign-in is saved)."),
             };
             format!("The site still asks this connection to prove it is a person (a bot check), even with the sign-in from {from}. {fix} Otherwise try again later or from another network.")
@@ -1034,7 +1137,7 @@ mod tests {
 
         let chrome = SignIn::Browser { browser: "chrome".into() };
         let locked = fail("ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271  for more info", &chrome);
-        assert!(locked.contains("Chrome") && locked.contains("Firefox or a cookies file"), "{locked}");
+        assert!(locked.contains("Chrome") && locked.contains("works through the Devidm extension"), "{locked}");
         let encrypted = fail("ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info", &chrome);
         assert!(encrypted.contains("couldn't read the sign-in from Chrome"), "{encrypted}");
         let missing = fail(r"ERROR: could not find firefox cookies database in 'C:\Users\Andrma\AppData\Roaming\Mozilla\Firefox\Profiles'", &firefox);
@@ -1083,6 +1186,88 @@ mod tests {
         let f: SignIn = serde_json::from_value(json!({"kind": "cookies_file", "path": "C:/x/c.txt"})).unwrap();
         assert_eq!(f, SignIn::CookiesFile { path: PathBuf::from("C:/x/c.txt") });
         assert_eq!(SignIn::default(), SignIn::Off);
+    }
+
+    fn shared(domain: &str, name: &str, value: &str) -> SharedCookie {
+        SharedCookie { domain: domain.into(), host_only: false, path: "/".into(), secure: true, http_only: false, expires: Some(1_900_000_000.5), name: name.into(), value: value.into() }
+    }
+
+    #[test]
+    fn shared_cookies_are_written_as_a_netscape_file() {
+        let host_only = SharedCookie { host_only: true, http_only: true, secure: false, expires: None, ..shared("www.youtube.com", "YSC", "a b") };
+        let text = netscape_cookies(&[shared(".youtube.com", "SAPISID", "x/y"), host_only, shared("m.youtube.com", "PREF", "f6=4&tz=Asia.Dubai")]).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "# Netscape HTTP Cookie File", "yt-dlp reads only files that start like this");
+        assert_eq!(lines[3], ".youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tx/y");
+        assert_eq!(lines[4], "#HttpOnly_www.youtube.com\tFALSE\t/\tFALSE\t0\tYSC\ta b", "host-only, session cookie");
+        assert_eq!(lines[5], ".m.youtube.com\tTRUE\t/\tTRUE\t1900000000\tPREF\tf6=4&tz=Asia.Dubai");
+        assert_eq!(lines.len(), 6);
+    }
+
+    #[test]
+    fn shared_cookies_cannot_add_lines_or_other_sites() {
+        // One bad field never becomes a line of its own; the cookie is left out.
+        for bad in [
+            SharedCookie { value: "1\n.evil.com\tTRUE\t/\tFALSE\t0\tSID\t2".into(), ..shared(".youtube.com", "A", "") },
+            SharedCookie { value: "1\t2".into(), ..shared(".youtube.com", "A", "") },
+            shared(".youtube.com", "A\tB", "1"),
+            shared(".youtube.com", "A=B", "1"),
+            shared(".youtube.com", "", "1"),
+            SharedCookie { path: "/\n".into(), ..shared(".youtube.com", "A", "1") },
+            SharedCookie { path: "watch".into(), ..shared(".youtube.com", "A", "1") },
+            SharedCookie { expires: Some(f64::NAN), ..shared(".youtube.com", "A", "1") },
+            SharedCookie { expires: Some(-5.0), ..shared(".youtube.com", "A", "1") },
+        ] {
+            let text = netscape_cookies(&[bad.clone(), shared(".youtube.com", "SAPISID", "ok")]).unwrap();
+            assert_eq!(text.lines().filter(|l| !l.is_empty() && !l.starts_with("# ")).count(), 1, "{bad:?}\n{text}");
+            assert!(netscape_cookies(&[bad]).is_err());
+        }
+        // Another site, even one that merely ends in the same letters, refuses the whole set.
+        for domain in [".google.com", "notyoutube.com", ".youtube.com.evil.net", "youtube.com\t", "you\ntube.com", ".youtube..com", ""] {
+            let e = netscape_cookies(&[shared(".youtube.com", "SAPISID", "ok"), shared(domain, "SID", "1")]).unwrap_err();
+            assert!(e.contains("other than YouTube"), "{domain:?}: {e}");
+        }
+        assert!(netscape_cookies(&[]).unwrap_err().contains("sign in"));
+        let many: Vec<SharedCookie> = (0..=MAX_SHARED_COOKIES).map(|i| shared(".youtube.com", &format!("c{i}"), "1")).collect();
+        assert!(netscape_cookies(&many).is_err());
+        let far = SharedCookie { expires: Some(1e300), ..shared(".youtube.com", "A", "1") };
+        assert!(netscape_cookies(&[far]).unwrap().contains("\t253402300799\t"));
+    }
+
+    #[test]
+    fn a_signed_in_account_is_recognised() {
+        assert!(signed_in(&[shared(".youtube.com", "PREF", "1"), shared(".youtube.com", "SAPISID", "abc")]));
+        assert!(signed_in(&[shared(".youtube.com", "__Secure-3PAPISID", "abc")]));
+        assert!(!signed_in(&[shared(".youtube.com", "PREF", "1"), shared(".youtube.com", "VISITOR_INFO1_LIVE", "x")]));
+        assert!(!signed_in(&[shared(".youtube.com", "SAPISID", "")]));
+    }
+
+    #[test]
+    fn the_extension_sign_in_is_used_as_a_cookies_file() {
+        let saved: SignIn = serde_json::from_value(json!({"kind": "extension"})).unwrap();
+        assert_eq!(saved, SignIn::Extension { file: PathBuf::new() });
+        let with_path: SignIn = serde_json::from_value(json!({"kind": "extension", "file": "C:/x.txt"})).unwrap();
+        assert_eq!(with_path, saved, "a path is never read from the settings");
+        assert_eq!(serde_json::to_value(SignIn::Extension { file: "/data/x".into() }).unwrap(), json!({"kind": "extension"}));
+        assert!(saved.validate().is_ok(), "the choice can be saved before anything is shared");
+
+        let dir = std::env::temp_dir().join(format!("devidm-ext-signin-{}", std::process::id()));
+        let file = shared_cookies_file(&dir);
+        assert!(file.starts_with(&dir));
+        let used = SignIn::Extension { file: file.clone() };
+        assert!(used.validate().unwrap_err().contains("Share my YouTube sign-in"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "# Netscape HTTP Cookie File\n").unwrap();
+        assert!(used.validate().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let a = build_args("https://e.com/v", &MediaSpec::default(), Path::new("D:/dl"), Path::new("D:/dl/.t"), &Tools::default(), Path::new("p.txt"), 0, &[], &used, &Proxy::default());
+        let i = a.iter().position(|x| x == "--cookies").unwrap();
+        assert_eq!(a[i + 1], file.display().to_string());
+        assert!(i < a.iter().position(|x| x == "--").unwrap());
+
+        let msg = fail(BOT, &used);
+        assert!(msg.contains("the Devidm extension") && msg.contains("opening the extension sends Devidm a fresh copy"), "{msg}");
     }
 
     fn proxy(s: &str) -> Proxy {

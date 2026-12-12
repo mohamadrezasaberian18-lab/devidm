@@ -293,6 +293,12 @@ fn reveal(file: Option<&std::path::Path>, dir: &std::path::Path) -> Res<()> {
     open_with_shell(file.and_then(|f| f.parent()).unwrap_or(dir))
 }
 
+/// Where the sign-in shared by the Devidm extension came from and when (Settings › Video sign-in).
+#[tauri::command]
+fn shared_sign_in(s: State<'_, AppState>) -> Option<devidm_engine::SharedSignIn> {
+    s.manager.shared_sign_in()
+}
+
 #[tauri::command]
 async fn browser_status(app: AppHandle) -> Res<browser::BrowserStatus> {
     Ok(browser::status(extension_dir(&app)))
@@ -535,6 +541,25 @@ pub fn run() {
                             show_main(&handle);
                             ipc::IpcResponse::ok(None)
                         }
+                        // The extension shares the browser's YouTube sign-in (Settings › Video sign-in
+                        // decides whether it is kept), or withdraws it.
+                        "sign_in" => {
+                            let cookies: Vec<devidm_engine::media::SharedCookie> = match serde_json::from_value(req.site_cookies.unwrap_or_default()) {
+                                Ok(c) => c,
+                                Err(_) => return ipc::IpcResponse::err("The browser sent a sign-in Devidm couldn't read."),
+                            };
+                            let res = state.manager.store_shared_sign_in(req.browser.as_deref().unwrap_or(""), &cookies);
+                            let _ = handle.emit("devidm://sign-in", state.manager.shared_sign_in());
+                            match res {
+                                Ok(info) => ipc::IpcResponse::data(serde_json::json!(info)),
+                                Err(e) => ipc::IpcResponse::err(e),
+                            }
+                        }
+                        "forget_sign_in" => {
+                            state.manager.forget_shared_sign_in();
+                            let _ = handle.emit("devidm://sign-in", None::<devidm_engine::SharedSignIn>);
+                            ipc::IpcResponse::ok(None)
+                        }
                         "add" => {
                             let Some(url) = req.url.clone() else { return ipc::IpcResponse::err("missing url") };
                             // The same link is already waiting, running or paused: don't add a twin.
@@ -661,6 +686,7 @@ pub fn run() {
             show_in_folder,
             open_download_folder,
             browser_status,
+            shared_sign_in,
             register_browser,
             open_extension_folder,
             app_version

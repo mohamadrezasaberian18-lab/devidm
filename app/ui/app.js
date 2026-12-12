@@ -708,7 +708,7 @@ async function loadSettings() {
   $("#s-stall").value = e.stall_timeout_secs;
   $("#s-ipv4").checked = e.ipv4_only;
   const si = e.media_sign_in || { kind: "off" };
-  const choice = si.kind === "browser" ? si.browser : si.kind === "cookies_file" ? "file" : "off";
+  const choice = si.kind === "browser" ? si.browser : si.kind === "cookies_file" ? "file" : si.kind === "extension" ? "extension" : "off";
   const sel = $("#s-signin");
   // A browser set outside this screen (settings.json) is kept rather than silently dropped.
   if (![...sel.options].some((o) => o.value === choice)) sel.add(new Option(choice, choice));
@@ -760,19 +760,40 @@ async function saveSettings() {
 
 const SIGNIN_NOTES = {
   off: "Without a sign-in, a bot check usually clears by itself later, or from another network. VPNs and shared connections are asked most often.",
-  firefox: "Sign in to the site in Firefox, then close Firefox once so the sign-in is saved. Devidm reads it each time it looks up or downloads a video. Chrome, Edge and Brave are not offered because they lock and encrypt their sign-ins so other programs can't read them; for those, export a cookies.txt file.",
+  extension: "Save this, then in the browser you watch YouTube in, open the Devidm extension and turn on “Share my YouTube sign-in”. The extension sends Devidm that browser’s youtube.com cookies and nothing else, and keeps them up to date while the browser is open. Turn it off there, or choose something else here, and Devidm deletes its copy. Only YouTube is shared this way.",
+  firefox: "Sign in to the site in Firefox, then close Firefox once so the sign-in is saved. Devidm reads it each time it looks up or downloads a video. Chrome, Edge, Brave and Opera encrypt their sign-ins so other programs can't read them; for those, choose them above (it works through the Devidm extension).",
   file: "Export the site's cookies with a cookies.txt browser extension and choose the file. Sites expire exported sign-ins, so export again if the bot check comes back. Keep the file private: whoever has it is signed in as you.",
 };
 function signInUI() {
   const v = $("#s-signin").value;
   $("#s-cookies-field").classList.toggle("hidden", v !== "file");
   $("#s-signin-note").textContent = SIGNIN_NOTES[v] || SIGNIN_NOTES.firefox;
+  showSharedSignIn();
 }
 function signInChoice() {
   const v = $("#s-signin").value;
   if (v === "off") return { kind: "off" };
+  if (v === "extension") return { kind: "extension" };
   if (v === "file") return { kind: "cookies_file", path: $("#s-cookies").value.trim() };
   return { kind: "browser", browser: v };
+}
+const BROWSER_NAMES = { chrome: "Chrome", edge: "Edge", brave: "Brave", opera: "Opera", firefox: "Firefox" };
+// What the extension has shared, under the choice. `info` comes with the devidm://sign-in event;
+// otherwise it is asked for.
+async function showSharedSignIn(info) {
+  const el = $("#s-signin-status");
+  const saved = state.settings?.engine.media_sign_in?.kind === "extension";
+  const on = $("#s-signin").value === "extension" && saved;
+  el.classList.toggle("hidden", !on);
+  if (!on) return;
+  if (info === undefined) info = await invoke("shared_sign_in").catch(() => null);
+  if (info) {
+    const mins = Math.max(0, Math.round((Date.now() / 1000 - info.updated_at) / 60));
+    const when = mins < 1 ? "just now" : mins < 60 ? `${mins} min ago` : mins < 2880 ? `${Math.round(mins / 60)} h ago` : `${Math.round(mins / 1440)} days ago`;
+    el.textContent = `Signed in through ${BROWSER_NAMES[info.browser] || "your browser"} · updated ${when} (${info.cookies} cookies).`;
+  } else {
+    el.textContent = "Nothing shared yet. Open the Devidm extension in your browser and turn on “Share my YouTube sign-in”. The Browser page connects the extension if it isn’t yet.";
+  }
 }
 function openSignInSettings() {
   closeAdd();
@@ -992,6 +1013,7 @@ async function init() {
     if (state.selected != null && ev.type !== "tick") refreshDrawer();
   });
   await listen("devidm://prompt-add", ({ payload }) => openAdd(payload));
+  await listen("devidm://sign-in", ({ payload }) => showSharedSignIn(payload ?? null));
   await listen("devidm://media-tools", ({ payload: p }) => {
     // The dialog and Settings › Video tools both show install progress; only one is on screen.
     for (const k of ["mt", "tools"]) {

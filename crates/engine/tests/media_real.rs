@@ -11,6 +11,8 @@
 //! * `sign_in_reaches_only_its_own_site`: the video sign-in (a cookies file) reaches the site it
 //!   belongs to, never another site, and never for requests queued by an AI assistant (MCP).
 //!   Real yt-dlp against a local server. Outside Windows it uses yt-dlp from PATH.
+//! * `extension_sign_in_is_read_by_yt_dlp`: the sign-in the browser extension shares is written
+//!   as a cookies file yt-dlp reads in full, and goes to no other site. yt-dlp as above.
 //! * `proxy_carries_every_video_connection`: Settings › Network's proxy (HTTP and SOCKS5, each
 //!   with a password) carries every lookup and download connection, FFmpeg's included; a live
 //!   stream FFmpeg can't fetch through SOCKS fails instead of connecting directly; the password
@@ -21,7 +23,7 @@
 //! Tools are cached in that folder, so later runs are quick.
 
 use devidm_engine::manager::ASSISTANT_SOURCE;
-use devidm_engine::media::{MediaSpec, SignIn, Tools};
+use devidm_engine::media::{MediaSpec, SharedCookie, SignIn, Tools};
 use devidm_engine::{mediatools, AddRequest, Manager, TaskStatus, TaskView};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -335,6 +337,67 @@ async fn sign_in_reaches_only_its_own_site() {
 
     s.media_sign_in = SignIn::Off;
     m.set_settings(s).unwrap();
+    m.shutdown().await;
+}
+
+/// A YouTube cookie as the extension sends it.
+fn yt_cookie(name: &str, value: &str) -> SharedCookie {
+    SharedCookie { domain: ".youtube.com".into(), host_only: false, path: "/".into(), secure: true, http_only: false, expires: Some(1_900_000_000.0), name: name.into(), value: value.into() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs yt-dlp (installed from the internet on Windows, from PATH elsewhere)"]
+async fn extension_sign_in_is_read_by_yt_dlp() {
+    let (m, _, out) = setup_or_path().await;
+    let out = out.join("extension-sign-in");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let (port, seen) = serve_recording_cookies();
+    let url = |name: &str| format!("http://127.0.0.1:{port}/{name}.mp4");
+    let download = |name: &str| {
+        m.add(AddRequest { url: url(name), dir: Some(out.clone()), media: Some(MediaSpec::default()), source: Some("manual".into()), ..Default::default() }).unwrap()
+    };
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+    let mut s = m.settings();
+    s.media_sign_in = SignIn::Extension { file: PathBuf::new() };
+    m.set_settings(s.clone()).unwrap();
+    m.forget_shared_sign_in();
+
+    // 1. Chosen, but nothing shared yet: explained, and yt-dlp never runs.
+    let id = download("early");
+    let t = wait_for(&m, id, "failure", Duration::from_secs(30), |t| t.status == TaskStatus::Failed).await;
+    println!("[extension] nothing shared: {:?}", t.error);
+    assert!(t.error.as_deref().unwrap_or("").contains("Share my YouTube sign-in"), "{:?}", t.error);
+    assert!(take().is_empty());
+
+    // 2. The cookies a browser shares, in every shape it sends them: yt-dlp reads the whole file.
+    let cookies = vec![
+        yt_cookie("SAPISID", "AbC/dEf-123"),
+        SharedCookie { http_only: true, ..yt_cookie("__Secure-3PSID", "g.a000-xyz") },
+        SharedCookie { domain: "www.youtube.com".into(), host_only: true, expires: None, ..yt_cookie("YSC", "q1w2e3") },
+        SharedCookie { secure: false, ..yt_cookie("PREF", "f6=40000000&tz=Asia.Dubai") },
+        SharedCookie { http_only: true, ..yt_cookie("LOGIN_INFO", "AFmmF2swRQIhAK:QUQ3MjNmeE") },
+    ];
+    let info = m.store_shared_sign_in("chrome", &cookies).expect("stored");
+    assert_eq!(info.cookies, cookies.len());
+    let file = devidm_engine::media::shared_cookies_file(m.data_dir());
+    let id = download("signed-in");
+    wait_for(&m, id, "download with the shared sign-in", Duration::from_secs(120), |t| t.status == TaskStatus::Completed).await;
+    let got = take();
+    println!("[extension] sent to the local site: {got:?}");
+    assert!(!got.is_empty() && got.iter().all(|c| c.is_empty()), "YouTube cookies went to another site: {got:?}");
+    // yt-dlp writes back every cookie it loaded when it finishes; all of them are there.
+    let after = std::fs::read_to_string(&file).unwrap();
+    println!("[extension] file after yt-dlp:\n{after}");
+    for c in &cookies {
+        assert!(after.contains(&format!("\t{}\t{}", c.name, c.value)), "yt-dlp dropped {}", c.name);
+    }
+
+    // 3. Choosing something else deletes the copy.
+    s.media_sign_in = SignIn::Off;
+    m.set_settings(s).unwrap();
+    assert!(!file.exists());
     m.shutdown().await;
 }
 
