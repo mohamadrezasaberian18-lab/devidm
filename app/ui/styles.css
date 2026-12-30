@@ -290,6 +290,16 @@ h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: v
 .diag ul { margin: 6px 0 0; padding-left: 18px; }
 
 /* forms */
+.performance { grid-column: 1 / -1; }
+.performance .row { justify-content: space-between; flex-wrap: wrap; min-height: 30px; }
+.performance h3 { display: flex; align-items: center; gap: 9px; margin: 0; }
+.performance h3 [data-icon], .performance .badge { color: var(--accent); }
+.performance .badge { background: var(--tint); border-color: var(--tint-line); }
+.performance .fine { margin-top: 5px; line-height: 1.5; }
+.performance [hidden] { display: none; }
+.performance .speed-fields { margin-top: 14px; grid-template-columns: repeat(4, minmax(0,1fr)); row-gap: 12px; }
+.speed-fields .field { justify-content: flex-end; margin: 0; }
+@media (max-width: 1080px) { .performance .speed-fields { grid-template-columns: repeat(2, minmax(0,1fr)); } }
 .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 410px), 1fr)); gap: 16px; align-items: start; }
 .card { border: 1px solid var(--line); background: var(--surface); border-radius: var(--r-lg); padding: 20px; }
 .field { display: flex; min-width: 0; flex-direction: column; gap: 6px; margin-bottom: 14px; }

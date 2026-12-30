@@ -15,8 +15,9 @@ use tokio_util::sync::CancellationToken;
 
 fn usage() -> ! {
     eprintln!(
-        "Devidm {}\n\nSTANDALONE DOWNLOAD (does not need the app):\n  devidm get <URL> [options]\n\nOPTIONS:\n  -c, --connections N   maximum parallel connections; more are added only while they raise the speed (default 16)\n  -o, --dir DIR         output folder (default .)\n  -n, --name NAME       output file name\n      --sha256 HEX      verify against an expected SHA-256\n      --hash            compute and print SHA-256\n      --limit KIB       speed limit in KiB/s\n      --resume PATH     continue an interrupted download saved at PATH\n  -H, --header 'K: V'   extra request header (repeatable)\n\n{}",
+        "Devidm {}\n\nSTANDALONE DOWNLOAD (does not need the app):\n  devidm get <URL> [options]\n\nOPTIONS:\n  -c, --connections N   maximum parallel connections; more are added only while they raise the speed (default {})\n  -o, --dir DIR         output folder (default .)\n  -n, --name NAME       output file name\n      --sha256 HEX      verify against an expected SHA-256\n      --hash            compute and print SHA-256\n      --limit KIB       speed limit in KiB/s\n      --resume PATH     continue an interrupted download saved at PATH\n  -H, --header 'K: V'   extra request header (repeatable)\n\n{}",
         env!("CARGO_PKG_VERSION"),
+        job::DEFAULT_CONNECTIONS,
         app::USAGE
     );
     std::process::exit(2)

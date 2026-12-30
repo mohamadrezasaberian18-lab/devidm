@@ -2,10 +2,11 @@
 (() => {
   const mb = 1024 ** 2;
   const now = Math.floor(Date.now() / 1000);
+  const defaults = { max_concurrent: 6, connections_per_download: 32, speed_limit_kbps: 0, max_retries: 10, stall_timeout_secs: 30 };
   const settings = {
-    engine: { download_dir: "C:\\Downloads\\Devidm", organize_by_category: true, max_concurrent: 3,
-      connections_per_download: 16, speed_limit_kbps: 0, max_retries: 10, compute_sha256: false,
-      auto_resume: true, proxy: null, user_agent: "Devidm", stall_timeout_secs: 30, ipv4_only: false },
+    defaults,
+    engine: { ...defaults, download_dir: "C:\\Downloads\\Devidm", organize_by_category: true, compute_sha256: false,
+      auto_resume: true, proxy: null, user_agent: "Devidm", media_sign_in: { kind: "off" }, ipv4_only: false },
     app: { schedule: { enabled: false, start: "02:00", stop: "07:00" }, close_to_tray: true,
       notify_on_complete: true, clipboard_monitor: true, after_completion: "none", theme: "dark" },
   };

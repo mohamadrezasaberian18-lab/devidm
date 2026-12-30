@@ -232,6 +232,55 @@ async fn a_replacement_address_cannot_receive_another_servers_credentials() {
 }
 
 #[tokio::test]
+async fn fast_defaults_match_the_cli_and_keep_saved_preferences() {
+    use devidm_engine::{JobConfig, Settings};
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = Manager::open(dir.path()).unwrap();
+    let s = fresh.settings();
+    assert_eq!(s.max_concurrent, 6);
+    assert_eq!(s.connections_per_download, 32);
+    assert_eq!(s.speed_limit_kbps, 0);
+    assert_eq!(JobConfig::new("", ".").connections, s.connections_per_download);
+    assert!(s.auto_resume);
+    assert!(!s.compute_sha256);
+    let custom =
+        Settings { max_concurrent: 2, connections_per_download: 8, speed_limit_kbps: 250, compute_sha256: true, ..s };
+    fresh.set_settings(custom).unwrap();
+    fresh.shutdown().await;
+    drop(fresh);
+    let reopened = Manager::open(dir.path()).unwrap();
+    let s = reopened.settings();
+    assert_eq!((s.max_concurrent, s.connections_per_download, s.speed_limit_kbps), (2, 8, 250));
+    assert!(s.compute_sha256);
+    reopened.shutdown().await;
+
+    let partial: Settings = serde_json::from_str(r#"{"max_concurrent":3,"proxy":null}"#).unwrap();
+    assert_eq!((partial.max_concurrent, partial.connections_per_download), (3, 32));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_queue_runs_six_tasks_keeps_the_rest_queued_and_verifies_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Manager::open(dir.path()).unwrap();
+    let data = random_bytes(512 * 1024, 172);
+    let srv = start(data.clone()).await;
+    srv.faults.delay_ms.store(25, Ordering::SeqCst);
+    let list = (0..9)
+        .map(|n| AddRequest { start_paused: false, ..file(&srv.url(&format!("member-{n}.bin")), dir.path()) })
+        .collect();
+    let result = m.add_batch(list, group("Default queue")).unwrap();
+    assert_eq!(result.ids.len(), 9);
+    let started = m.list();
+    assert_eq!(started.iter().filter(|t| t.status == TaskStatus::Downloading).count(), 6);
+    assert_eq!(started.iter().filter(|t| t.status == TaskStatus::Queued).count(), 3);
+    until(|| m.list().iter().all(|t| t.status == TaskStatus::Completed)).await;
+    for t in m.list() {
+        assert!(std::fs::read(t.path.unwrap()).unwrap() == data);
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_from_disk_cannot_disable_the_scheduler_or_overflow_the_rate() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("settings.json"), r#"{"max_concurrent":0,"connections_per_download":999,"speed_limit_kbps":18446744073709551615,"stall_timeout_secs":0}"#).unwrap();

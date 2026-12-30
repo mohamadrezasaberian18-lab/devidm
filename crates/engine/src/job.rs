@@ -20,9 +20,13 @@ use tokio_util::sync::CancellationToken;
 const UNKNOWN: u64 = u64::MAX;
 const WRITE_BUF: usize = 512 * 1024;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
+/// Connection ceiling for a new desktop or standalone download.
+pub const DEFAULT_CONNECTIONS: usize = 32;
+pub const DEFAULT_MIN_SEGMENT: u64 = 512 * 1024;
+const FIRST_RANGE: u64 = 1024 * 1024;
 const INITIAL_CONNECTIONS: usize = 4;
 /// How often the connection controller samples aggregate throughput.
-const SAMPLE_EVERY: Duration = Duration::from_millis(300);
+const SAMPLE_EVERY: Duration = Duration::from_millis(200);
 /// Speed must rise by this factor after adding connections to count as an improvement.
 const GAIN_THRESHOLD: f64 = 1.10;
 /// Consecutive non-improving steps before the link is treated as saturated.
@@ -55,12 +59,12 @@ impl JobConfig {
             url: url.into(),
             dir: dir.into(),
             file_name: None,
-            connections: 16,
+            connections: DEFAULT_CONNECTIONS,
             headers: Vec::new(),
             expected_sha256: None,
             compute_sha256: false,
             max_retries: 10,
-            min_segment: 1024 * 1024,
+            min_segment: DEFAULT_MIN_SEGMENT,
             stall_timeout: Duration::from_secs(30),
         }
     }
@@ -168,6 +172,7 @@ pub struct JobShared {
     pub active_connections: AtomicU32,
     /// Highest number of simultaneous connections reached by this run.
     pub peak_connections: AtomicU32,
+    worker_share: AtomicU32,
     pub retries: AtomicU32,
     phase: AtomicU8,
     pub segments: Mutex<Vec<Segment>>,
@@ -182,6 +187,19 @@ impl JobShared {
         s.total.store(UNKNOWN, Ordering::Relaxed);
         Arc::new(s)
     }
+    /// A browser, CLI or desktop request still sets an upper bound. The manager
+    /// can lower the growth target while other files share the same host.
+    pub(crate) fn set_worker_share(&self, share: usize) {
+        self.worker_share.store(share.clamp(1, DEFAULT_CONNECTIONS) as u32, Ordering::Relaxed);
+    }
+
+    pub(crate) fn worker_target(&self, ceiling: usize) -> usize {
+        match self.worker_share.load(Ordering::Relaxed) {
+            0 => ceiling, // standalone CLI transfer
+            share => ceiling.min(share as usize),
+        }
+    }
+
     pub fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Relaxed) {
             1 => Phase::Probing,
@@ -231,6 +249,7 @@ struct Ctx {
     /// Workers still alive. A throttled worker may retire only while others remain, so a
     /// download adapts to per-IP connection limits without ever dropping to zero.
     live_workers: AtomicU32,
+    split_after: std::time::Instant,
     throttle_noticed: std::sync::atomic::AtomicBool,
 }
 
@@ -252,16 +271,17 @@ pub async fn run(
     } else if cfg.connections <= 1 {
         None // a single stream can reuse the entire response, regardless of file size
     } else {
-        Some(cfg.min_segment.clamp(64 * 1024, 1024 * 1024))
+        Some(FIRST_RANGE)
     };
-    let (info, response) = loop {
+    let (info, response, latency) = loop {
+        let started = std::time::Instant::now();
         let r = tokio::select! {
             r = tokio::time::timeout(cfg.stall_timeout, probe::begin(client, &url, &cfg.headers, first_bytes)) =>
                 r.unwrap_or_else(|_| Err(EngineError::Stalled(cfg.stall_timeout.as_secs()))),
             _ = cancel.cancelled() => return Err(EngineError::Cancelled),
         };
         match r {
-            Ok(i) => break i,
+            Ok((info, response)) => break (info, response, started.elapsed()),
             Err(e) if e.is_retryable() && attempt < cfg.max_retries.min(5) => {
                 attempt += 1;
                 shared.retries.fetch_add(1, Ordering::Relaxed);
@@ -345,6 +365,11 @@ pub async fn run(
     };
     let file = Arc::new(file);
 
+    // Keep the first response useful in full even if later workers split into
+    // smaller pieces. Small files need no additional requests for metadata.
+    let full_chunks = info.total.unwrap_or(0) / FIRST_RANGE;
+    let initial_count =
+        shared.worker_target(cfg.connections.clamp(1, INITIAL_CONNECTIONS)).min(full_chunks.max(1) as usize);
     let segments = match checkpoint {
         Some(cp) => cp
             .segments
@@ -357,12 +382,7 @@ pub async fn run(
             .collect(),
         // Plan only as many pieces as the connections we start with; more appear by
         // splitting when connections are added. Fewer requests = friendlier to rate limits.
-        None => plan_segments(
-            info.total,
-            info.accepts_ranges,
-            cfg.connections.clamp(1, INITIAL_CONNECTIONS),
-            cfg.min_segment,
-        ),
+        None => plan_segments(info.total, info.accepts_ranges, initial_count, cfg.min_segment),
     };
     let already: u64 = segments.iter().map(|s| s.pos - s.start).sum();
     shared.downloaded.store(already, Ordering::Relaxed);
@@ -370,12 +390,17 @@ pub async fn run(
     *shared.segments.lock().unwrap() = segments;
 
     // Never open more connections than the file can use.
-    let workers = if info.accepts_ranges {
+    let workers = if info.accepts_ranges && info.total.is_some_and(|t| t > FIRST_RANGE) {
         let segments = (info.total.unwrap_or(0) / cfg.min_segment.max(64 * 1024)).max(1);
         cfg.connections.clamp(1, 64).min(segments as usize)
     } else {
         1
     };
+    // A fast first response can finish while its peers are still waiting for
+    // headers. Splitting one of those ranges would add another round trip.
+    // Keep idle checkpoint ranges claimable immediately and allow new splits
+    // by the controller's first measurement, even on a very slow handshake.
+    let split_grace = if initial.is_some() { (latency * 2).min(SAMPLE_EVERY * 2) } else { Duration::ZERO };
     let job_cancel = cancel.child_token();
     let ctx = Arc::new(Ctx {
         client: client.clone(),
@@ -394,6 +419,7 @@ pub async fn run(
         max_retries: cfg.max_retries,
         stall: cfg.stall_timeout,
         live_workers: AtomicU32::new(0),
+        split_after: std::time::Instant::now() + split_grace,
         throttle_noticed: false.into(),
     });
 
@@ -435,7 +461,7 @@ pub async fn run(
         c.live_workers.fetch_add(1, Ordering::Relaxed);
         set.spawn(async move { worker(c).await });
     };
-    while spawned < workers.min(INITIAL_CONNECTIONS) {
+    while spawned < workers.min(initial_count) {
         spawn_worker(&mut set);
         spawned += 1;
     }
@@ -450,16 +476,22 @@ pub async fn run(
         let res = tokio::select! {
             r = set.join_next() => match r { Some(r) => r, None => break },
             _ = sample.tick(), if spawned < workers => {
-                let can_grow = !ctx.throttle_noticed.load(Ordering::Relaxed) && !job_cancel.is_cancelled() && has_spare_work(&ctx);
+                let target = shared.worker_target(workers);
                 let elapsed = last_sample.elapsed().as_secs_f64();
                 last_sample = std::time::Instant::now();
                 let bytes = shared.downloaded.load(Ordering::Relaxed);
                 let rate = bytes.saturating_sub(previous_bytes) as f64 / elapsed.max(0.001);
                 previous_bytes = bytes;
                 let at_limit = ctx.limiters.iter().any(|l| l.rate() > 0 && rate >= l.rate() as f64 * 0.9);
+                if spawned >= target || at_limit {
+                    // No new workers were tried. Start from a fresh baseline
+                    // when a peer finishes or the user lifts the speed limit.
+                    ctl = RampController::new(bytes);
+                    continue;
+                }
                 let add = ctl.on_sample(bytes, elapsed, spawned);
-                if can_grow && !at_limit && add > 0 {
-                    for _ in 0..add.min(workers - spawned) {
+                if add > 0 && !ctx.throttle_noticed.load(Ordering::Relaxed) && !job_cancel.is_cancelled() && has_spare_work(&ctx) {
+                    for _ in 0..add.min(target - spawned) {
                         spawn_worker(&mut set);
                         spawned += 1;
                     }
@@ -673,6 +705,7 @@ fn has_spare_work(ctx: &Ctx) -> bool {
     let segs = ctx.shared.segments.lock().unwrap();
     segs.iter().any(|s| !s.active && !s.is_complete())
         || (ctx.accepts_ranges
+            && std::time::Instant::now() >= ctx.split_after
             && segs
                 .iter()
                 .any(|s| s.active && s.end != UNKNOWN && (s.end + 1).saturating_sub(s.cursor) >= ctx.min_segment * 2))
@@ -685,7 +718,10 @@ fn claim(ctx: &Ctx, segs: &mut Vec<Segment>) -> Option<usize> {
         return Some(i);
     }
     // Every split is one more request; after the server has pushed back, stop adding them.
-    if !ctx.accepts_ranges || ctx.throttle_noticed.load(Ordering::Relaxed) {
+    if !ctx.accepts_ranges
+        || ctx.throttle_noticed.load(Ordering::Relaxed)
+        || std::time::Instant::now() < ctx.split_after
+    {
         return None;
     }
     let (i, remaining) = segs

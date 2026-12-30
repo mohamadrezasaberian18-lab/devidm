@@ -301,7 +301,7 @@ async fn stops_adding_connections_when_line_is_full() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uses_the_first_response_for_small_and_non_range_files() {
-    for (no_range, size) in [(false, 192 * 1024), (true, 2 * 1024 * 1024)] {
+    for (no_range, size) in [(false, 192 * 1024), (false, 1024 * 1024), (true, 2 * 1024 * 1024)] {
         let body = random_bytes(size, 51);
         let srv = start(body.clone()).await;
         srv.faults.no_range.store(no_range, Ordering::SeqCst);
@@ -314,11 +314,37 @@ async fn uses_the_first_response_for_small_and_non_range_files() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_first_request_continues_at_the_next_byte_without_retry() {
-    // Too small for two workers, but larger than the first 256 KiB range.
+    // A host may return a shorter range than requested. The continuation
+    // must start at the actual response boundary even with zero retries.
     let body = random_bytes(384 * 1024 + 17, 52);
     let srv = start(body.clone()).await;
+    srv.faults.range_limit.store(256 * 1024, Ordering::SeqCst);
     let dir = tempfile::tempdir().unwrap();
     let mut c = cfg(srv.url("large.bin"), dir.path());
+    c.max_retries = 0;
+    let out = run(&c).await.unwrap();
+    assert_eq!(srv.faults.requests.load(Ordering::SeqCst), 2);
+    assert!(std::fs::read(out.path).unwrap() == body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_first_range_does_not_split_peers_still_waiting_for_headers() {
+    let body = random_bytes(4 * 1024 * 1024, 604);
+    let srv = start(body.clone()).await;
+    srv.faults.header_delay_ms.store(150, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let c = JobConfig::new(srv.url("delayed.bin"), dir.path());
+    let out = run(&c).await.unwrap();
+    assert_eq!(srv.faults.requests.load(Ordering::SeqCst), 4);
+    assert!(std::fs::read(out.path).unwrap() == body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_mib_is_followed_by_only_the_missing_tail() {
+    let body = random_bytes(1536 * 1024, 605);
+    let srv = start(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = JobConfig::new(srv.url("tail.bin"), dir.path());
     c.max_retries = 0;
     let out = run(&c).await.unwrap();
     assert_eq!(srv.faults.requests.load(Ordering::SeqCst), 2);

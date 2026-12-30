@@ -20,6 +20,8 @@ pub struct Faults {
     /// For the first N requests, close the connection after `cut_after` body bytes.
     pub cut_responses: AtomicU32,
     pub cut_after: AtomicU64,
+    /// Delay the start of each response to simulate a high-latency host.
+    pub header_delay_ms: AtomicU64,
     /// Sleep this many ms per 64 KiB written (throttling).
     pub delay_ms: AtomicU64,
     /// Respond with this status to every request when non-zero.
@@ -110,6 +112,10 @@ pub async fn start(body: Vec<u8>) -> TestServer {
                     if max > 0 && in_flight > max {
                         let _ = sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n").await;
                         continue;
+                    }
+                    let delay = f.header_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
                     let later_status = f.later_status.load(Ordering::SeqCst);
                     let status = if !first && later_status != 0 { later_status } else { f.status.load(Ordering::SeqCst) };

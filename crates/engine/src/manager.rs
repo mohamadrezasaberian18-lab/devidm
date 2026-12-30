@@ -48,8 +48,8 @@ impl Default for Settings {
         Self {
             download_dir: default_download_dir(),
             organize_by_category: true,
-            max_concurrent: 3,
-            connections_per_download: 16,
+            max_concurrent: 6,
+            connections_per_download: job::DEFAULT_CONNECTIONS,
             speed_limit_kbps: 0,
             max_retries: 10,
             compute_sha256: false,
@@ -334,6 +334,31 @@ impl Entry {
             speed: 0.0,
             last_sample: None,
         }
+    }
+}
+
+/// Split the adaptive growth budget across downloads from one host. A file
+/// with a lower user setting leaves its unused share for larger transfers.
+/// Do not interrupt existing requests if another file joins mid-transfer.
+fn share_connections(st: &State, per_file: usize) {
+    let mut sites: HashMap<String, Vec<(usize, &JobShared)>> = HashMap::new();
+    for e in st.tasks.values().filter(|e| e.cancel.is_some() && e.rec.media.is_none()) {
+        let host = url::Url::parse(&e.rec.url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+        let desired = e.rec.connections.unwrap_or(per_file).clamp(1, job::DEFAULT_CONNECTIONS);
+        sites.entry(host).or_default().push((desired, &e.shared));
+    }
+    for jobs in sites.values_mut() {
+        assign_worker_shares(jobs);
+    }
+}
+
+fn assign_worker_shares(jobs: &mut [(usize, &JobShared)]) {
+    jobs.sort_by_key(|(desired, _)| *desired);
+    let mut remaining = job::DEFAULT_CONNECTIONS;
+    for (i, &(desired, shared)) in jobs.iter().enumerate() {
+        let share = desired.min(remaining / (jobs.len() - i)).max(1);
+        shared.set_worker_share(share);
+        remaining = remaining.saturating_sub(share);
     }
 }
 
@@ -952,12 +977,13 @@ impl Manager {
                     expected_sha256: e.rec.expected_sha256.clone(),
                     compute_sha256: settings.compute_sha256,
                     max_retries: settings.max_retries,
-                    min_segment: 1024 * 1024,
+                    min_segment: job::DEFAULT_MIN_SEGMENT,
                     stall_timeout: Duration::from_secs(settings.stall_timeout_secs),
                 };
                 to_start.push((e.rec.id, cfg, e.shared.clone(), e.rec.path.clone(), token, e.limiter.clone(), stopped));
                 let _ = self.inner.events.send(Event::Changed { task: view(e) });
             }
+            share_connections(&st, settings.connections_per_download);
             if !to_start.is_empty() || !media_start.is_empty() {
                 st.dirty = true;
                 if !st.was_busy {
@@ -972,7 +998,17 @@ impl Manager {
             tokio::spawn(async move {
                 let _stopped = stopped;
                 let res = media::run(
-                    &tools, &url, &spec, &dir, &temp, limit, &headers, &sign_in, proxy.as_deref(), shared.clone(), token,
+                    &tools,
+                    &url,
+                    &spec,
+                    &dir,
+                    &temp,
+                    limit,
+                    &headers,
+                    &sign_in,
+                    proxy.as_deref(),
+                    shared.clone(),
+                    token,
                 )
                 .await;
                 m.finish(id, &shared, res);
@@ -1145,7 +1181,12 @@ impl Manager {
 
     /// Ask yt-dlp what a link offers, without downloading it. `source` is who asked ("manual",
     /// "cli", [`ASSISTANT_SOURCE`]…); it decides whether the video sign-in may be used.
-    pub async fn media_inspect(&self, url: &str, playlist: bool, source: Option<&str>) -> crate::Result<media::MediaInfo> {
+    pub async fn media_inspect(
+        &self,
+        url: &str,
+        playlist: bool,
+        source: Option<&str>,
+    ) -> crate::Result<media::MediaInfo> {
         let url = parse_url(url)?;
         let settings = self.settings();
         let sign_in = settings.sign_in_for(source);
@@ -1290,6 +1331,27 @@ fn normalize_url(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::normalize_url;
+
+    #[test]
+    fn host_growth_budget_gives_back_unneeded_slots_and_honors_smaller_limits() {
+        use super::{assign_worker_shares, JobShared};
+        let jobs: Vec<_> = (0..6).map(|_| JobShared::new()).collect();
+        let mut all: Vec<_> = jobs.iter().map(|j| (32, j.as_ref())).collect();
+        assign_worker_shares(&mut all);
+        let initial: Vec<_> = jobs.iter().map(|j| j.worker_target(32)).collect();
+        assert!(initial.iter().all(|n| (5..=6).contains(n)));
+        assert_eq!(initial.iter().sum::<usize>(), 32);
+
+        // Two jobs are capped by the user. The rest of the slots go to
+        // the uncapped job and can be redistributed when a file completes.
+        assign_worker_shares(&mut [(32, &jobs[0]), (1, &jobs[1]), (3, &jobs[2])]);
+        assert_eq!(jobs[0].worker_target(32), 28);
+        assert_eq!(jobs[1].worker_target(32), 1);
+        assert_eq!(jobs[2].worker_target(32), 3);
+        assign_worker_shares(&mut [(32, &jobs[0])]);
+        assert_eq!(jobs[0].worker_target(32), 32);
+        assert_eq!(jobs[0].worker_target(2), 2);
+    }
 
     #[test]
     fn normalizes_for_duplicate_matching() {

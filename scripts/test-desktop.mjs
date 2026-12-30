@@ -214,9 +214,32 @@ try {
   assert.equal((await command("list")).tasks.length, 0);
   for (let i = 0; i < 50 && (await readdir(downloads)).length > 3; i++) await wait(100);
   assert.equal((await readdir(downloads)).length, 3, "Clean up removed partial downloads");
+  // The fixture has saved limits. Applying the preset must leave the chosen
+  // destination, integrity preference and other unrelated settings alone.
+  await page.click('[data-view="settings"]');
+  await page.waitForSelector("#s-use-recommended");
+  assert.equal(await page.inputValue("#s-concurrent"), "2");
+  assert.equal(await page.inputValue("#s-conns"), "4");
+  await page.click("#s-use-recommended");
+  await page.waitForSelector("#s-recommended");
+  assert.equal(await page.inputValue("#s-concurrent"), "6");
+  assert.equal(await page.inputValue("#s-conns"), "32");
+  assert.equal(await page.inputValue("#s-limit"), "0");
+  assert(await page.isChecked("#s-sha"));
+  assert.equal(await page.inputValue("#s-dir"), downloads);
+  await page.click("#btn-save-settings");
+  await page.waitForFunction(() => window.__devidm.state.settings.engine.max_concurrent === 6);
+  const saved = await command("settings");
+  assert.equal(saved.connections_per_download, 32);
+  assert.equal(saved.max_concurrent, 6);
+  assert.equal(saved.download_dir, downloads);
+  const prefs = JSON.parse(await readFile(join(tmp, "settings.json"), "utf8"));
+  assert.equal(prefs.compute_sha256, true);
+  assert.equal(prefs.media_sign_in.kind, "off");
+  await screenshot("recommended");
   await quit();
   assert.deepEqual(errors, []);
-  console.log("PASS: drop, review, group, queue limit, pause, rename, restart, resume, three SHA-256 checks, safe bulk removal, browser helper and CLI groups");
+  console.log("PASS: drop, review, group, queue limit, pause, rename, restart, resume, three SHA-256 checks, safe bulk removal, browser helper, CLI groups and saved speed preset");
 } catch (e) {
   if (page) {
     await screenshot("error").catch(() => {});

@@ -128,12 +128,17 @@ async fn set_task_limits(s: State<'_, AppState>, id: u64, speed_limit_kbps: Opti
 #[derive(Serialize)]
 struct AllSettings {
     engine: Settings,
+    defaults: Settings,
     app: AppSettings,
 }
 
 #[tauri::command]
 async fn get_settings(s: State<'_, AppState>) -> Res<AllSettings> {
-    Ok(AllSettings { engine: s.manager.settings(), app: s.app_settings.lock().unwrap().clone() })
+    Ok(AllSettings {
+        engine: s.manager.settings(),
+        defaults: Settings::default(),
+        app: s.app_settings.lock().unwrap().clone(),
+    })
 }
 
 #[tauri::command]

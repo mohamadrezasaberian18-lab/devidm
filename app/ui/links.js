@@ -109,7 +109,7 @@ function openAdd(prefill = {}) {
   $("#m-paused").checked = false;
   $("#m-file-opts").open = !!prefill.file_name;
   mErrClear();
-  $("#m-conns").placeholder = `Auto (up to ${state.settings?.engine.connections_per_download || 16})`;
+  $("#m-conns").placeholder = state.settings ? `Auto (up to ${state.settings.engine.connections_per_download})` : "Automatic";
   $("#m-dir").placeholder = state.settings?.engine.organize_by_category ? "Automatic (by category)" : state.settings?.engine.download_dir || "Default folder";
   pendingHeaders = prefill.headers || [];
   headerLink = pendingHeaders.length ? linkKey(prefill.url) : null;

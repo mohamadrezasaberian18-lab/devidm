@@ -256,6 +256,41 @@ test("settings, per-file limits, theme, concurrency and pause/resume", async t =
   assert.equal(await p.locator(".child[data-status=paused]").count(), 2);
 });
 
+test("speed preset covers fresh installs and only restores the three performance controls", async t => {
+  const p = await preview(t, true);
+  await p.click('[data-view="settings"]');
+  await p.waitForSelector("#s-recommended");
+  const values = () => p.evaluate(() =>
+    ["s-concurrent", "s-conns", "s-limit", "s-retries", "s-stall"].map(id => document.getElementById(id).valueAsNumber)
+  );
+  assert.deepEqual(await values(), [6, 32, 0, 10, 30]);
+  await p.fill("#s-dir", "C:\\Test\\Selected");
+  await p.fill("#s-concurrent", "3");
+  await p.fill("#s-conns", "16");
+  await p.fill("#s-limit", "700");
+  await p.fill("#s-retries", "5");
+  await p.fill("#s-stall", "15");
+  await p.check("#s-sha");
+  await p.click("#btn-save-settings");
+  await p.waitForFunction(() => window.__devidm.state.settings.engine.speed_limit_kbps === 700);
+  await p.click('[data-filter="all"]');
+  await p.click('[data-view="settings"]');
+  assert.deepEqual(await values(), [3, 16, 700, 5, 15]);
+  await p.click("#s-use-recommended");
+  assert.deepEqual(await values(), [6, 32, 0, 5, 15]);
+  assert(await p.isChecked("#s-sha"));
+  assert.equal(await p.inputValue("#s-dir"), "C:\\Test\\Selected");
+  assert.equal(await p.evaluate(() => window.__devidm.state.settings.engine.speed_limit_kbps), 700);
+  await p.click("#btn-save-settings");
+  await p.waitForFunction(() => window.__devidm.state.settings.engine.speed_limit_kbps === 0);
+  assert.equal(await p.innerText("#foot-speed"), "Unlimited");
+  assert(await p.isVisible("#s-recommended"));
+  assert.equal(await p.inputValue("#s-signin"), "off");
+  assert.match(await p.innerText("#tools-status"), /Deno/);
+  await p.setViewportSize({ width: 360, height: 750 });
+  assert(await p.evaluate(() => [...document.querySelectorAll(".settings .card")].every(e => e.scrollWidth <= e.clientWidth + 1)));
+});
+
 test("navigation and primary actions are reachable on short and narrow windows", async t => {
   const p = await preview(t);
   for (const [width, height] of [[360, 750], [660, 580], [860, 560], [1024, 700], [1180, 760], [1440, 900]]) {

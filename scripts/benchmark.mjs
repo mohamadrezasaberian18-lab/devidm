@@ -1,5 +1,6 @@
 // Controlled local comparison. Run: node scripts/benchmark.mjs <CLI> [other CLI ...]
 // The timer includes process startup and final sync, excludes hash verification.
+// Use the real defaults unless a scenario explicitly tests one connection.
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
@@ -32,7 +33,9 @@ const cases = [
   { title: "192 KiB, 100 ms response delay", size: 192 * 1024, latency: 100 },
   { title: "2 MiB, no ranges, 100 ms delay", size: 2 * MiB, latency: 100, plain: true },
   { title: "8 MiB, one connection, 100 ms delay", size: 8 * MiB, latency: 100, connections: 1 },
+  { title: "32 MiB, 150 ms response delay", size: 32 * MiB, latency: 150 },
   { title: "40 MiB, 640 KiB/s per connection", size: 40 * MiB, cap: 640 * 1024 },
+  { title: "96 MiB, 1 MiB/s per connection", size: 96 * MiB, cap: MiB },
   { title: "256 MiB, unrestricted", size: 256 * MiB },
 ];
 for (const test of cases) {
@@ -51,7 +54,7 @@ for (const test of cases) {
     res.writeHead(match ? 206 : 200, headers);
     if (!test.cap) return res.end(data.subarray(start, end + 1));
     res.flushHeaders();
-    const begin = performance.now(), step = test.cap / 20;
+    const begin = performance.now(), step = Math.max(1, Math.floor(test.cap / 20));
     for (let at = start; at <= end; at += step) {
       const next = Math.min(end + 1, at + step);
       await wait(Math.max(1, begin + (next - start) * 1000 / test.cap - performance.now()));
@@ -71,7 +74,9 @@ for (const test of cases) {
         const exe = cli[index];
         requests = 0;
         const start = performance.now();
-        await run(exe, ["get", url, "-c", String(test.connections ?? 16), "-o", dir], { windowsHide: true, timeout: 90000 });
+        const args = ["get", url, "-o", dir];
+        if (test.connections) args.push("-c", String(test.connections));
+        await run(exe, args, { windowsHide: true, timeout: 90000 });
         const ms = Math.round(performance.now() - start);
         const file = join(dir, "sample.bin");
         if (await fileHash(file) !== expected) throw Error("SHA-256 mismatch");

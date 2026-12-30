@@ -123,16 +123,24 @@
         <div class="view-head"><div><h1>Settings</h1><p class="sub">Save to apply your download and app preferences.</p></div>
           <div class="actions"><button class="primary" id="btn-save-settings">Save changes</button></div></div>
         <div class="settings">
+          <div class="card performance">
+            <div class="row">
+              <h3><span data-icon="gauge"></span>Download speed</h3>
+              <span id="s-recommended" class="badge" hidden>Recommended</span>
+              <button id="s-use-recommended" class="ghost small" type="button" hidden>Use recommended</button>
+            </div>
+            <p class="fine" id="s-speed-note"></p>
+            <div class="grid2 speed-fields">
+              <div class="field"><label for="s-concurrent">Simultaneous downloads</label><input id="s-concurrent" type="number" min="1" max="32" /></div>
+              <div class="field"><label for="s-conns">Max connections per file</label><input id="s-conns" type="number" min="1" max="32" /></div>
+              <div class="field"><label for="s-limit">Speed (KiB/s, 0 = unlimited)</label><input id="s-limit" type="number" min="0" /></div>
+              <div class="field"><label for="s-retries">Retries per connection</label><input id="s-retries" type="number" min="0" max="100" /></div>
+            </div>
+          </div>
           <div class="card">
             <h3>Downloads</h3>
             <div class="field"><label for="s-dir">Download folder</label><div class="row"><input id="s-dir" type="text" spellcheck="false" /><button class="ghost" id="s-dir-pick">Browse</button></div></div>
             <div class="toggle-row"><div><b><label for="s-organize">Organize by category</label></b><p>Video, Music, Archives, Documents, Programs, Images go to their own sub-folders.</p></div><input type="checkbox" class="switch" id="s-organize" /></div>
-            <div class="grid2">
-              <div class="field"><label for="s-concurrent">Simultaneous downloads</label><input id="s-concurrent" type="number" min="1" max="32" /></div>
-              <div class="field"><label for="s-conns">Max connections per download</label><input id="s-conns" type="number" min="1" max="32" /></div>
-              <div class="field"><label for="s-limit">Speed limit (KB/s, 0 = unlimited)</label><input id="s-limit" type="number" min="0" /></div>
-              <div class="field"><label for="s-retries">Retries per connection</label><input id="s-retries" type="number" min="0" max="100" /></div>
-            </div>
             <div class="toggle-row"><div><b><label for="s-sha">Compute SHA-256 for every download</label></b><p>Shown in details. Downloads with a supplied checksum are always verified.</p></div><input type="checkbox" class="switch" id="s-sha" /></div>
             <div class="toggle-row"><div><b><label for="s-autoresume">Resume unfinished downloads on start</label></b><p>Recovers automatically after a crash, restart or power loss.</p></div><input type="checkbox" class="switch" id="s-autoresume" /></div>
           </div>
@@ -232,7 +240,7 @@
         <div class="d-section hidden" id="d-diag"><h4>Diagnosis</h4><div class="diag" id="d-diag-body"></div></div>
         <div class="d-section hidden" id="d-refresh"><h4>Refresh address</h4><div class="row"><input id="d-refresh-url" type="text" placeholder="Paste a fresh link to the same file" spellcheck="false" /><button class="ghost" id="d-refresh-go">Use</button></div></div>
         <div class="d-section" id="d-limit-section"><h4>Limits for this download</h4><div class="grid2">
-          <div class="field"><label for="d-limit">Speed (KB/s, 0 = none)</label><input id="d-limit" type="number" min="0" /></div>
+          <div class="field"><label for="d-limit">Speed (KiB/s, 0 = none)</label><input id="d-limit" type="number" min="0" /></div>
           <div class="field"><label for="d-conns">Max connections</label><input id="d-conns" type="number" min="1" max="32" /></div></div>
           <button class="ghost small" id="d-limits-save">Apply</button>
           <p class="fine">Connection changes apply on the next start or resume.</p></div>

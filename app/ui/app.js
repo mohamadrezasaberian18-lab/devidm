@@ -658,6 +658,30 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = t;
   drawChart();
 }
+const speedPreferences = {
+  "#s-concurrent": "max_concurrent",
+  "#s-conns": "connections_per_download",
+  "#s-limit": "speed_limit_kbps",
+};
+function updateSpeedRecommendation() {
+  const defaults = state.settings?.defaults;
+  if (!defaults) return;
+  const matches = Object.entries(speedPreferences).every(([id, key]) => $(id).valueAsNumber === defaults[key]);
+  $("#s-recommended").hidden = !matches;
+  $("#s-use-recommended").hidden = matches;
+  $("#s-speed-note").textContent = matches
+    ? "Devidm starts with a few connections and adds more when speed improves. Files on the same host share the available connections."
+    : `Recommended settings allow ${defaults.max_concurrent} files at once, up to ${defaults.connections_per_download} adaptive connections per file and no speed limit.`;
+}
+function useRecommendedSpeed() {
+  const defaults = state.settings?.defaults;
+  if (!defaults) return;
+  for (const [id, key] of Object.entries(speedPreferences)) $(id).value = defaults[key];
+  updateSpeedRecommendation();
+  $("#btn-save-settings").focus({ preventScroll: true });
+  toast("Select Save changes to apply the recommended speeds.");
+}
+
 async function loadSettings() {
   const s = await invoke("get_settings");
   state.settings = s;
@@ -667,6 +691,7 @@ async function loadSettings() {
   $("#s-concurrent").value = e.max_concurrent;
   $("#s-conns").value = e.connections_per_download;
   $("#s-limit").value = e.speed_limit_kbps;
+  updateSpeedRecommendation();
   $("#foot-speed").textContent = e.speed_limit_kbps ? speed(e.speed_limit_kbps * 1024) + " limit" : "Unlimited";
   $("#speed-settings").classList.toggle("limited", !!e.speed_limit_kbps);
   $("#s-retries").value = e.max_retries;
@@ -704,15 +729,15 @@ async function saveSettings() {
   const engine = { ...s.engine,
     download_dir: $("#s-dir").value.trim() || s.engine.download_dir,
     organize_by_category: $("#s-organize").checked,
-    max_concurrent: num("#s-concurrent", 3),
-    connections_per_download: num("#s-conns", 16),
+    max_concurrent: num("#s-concurrent", s.defaults.max_concurrent),
+    connections_per_download: num("#s-conns", s.defaults.connections_per_download),
     speed_limit_kbps: Math.max(0, num("#s-limit", 0)),
-    max_retries: num("#s-retries", 10),
+    max_retries: num("#s-retries", s.defaults.max_retries),
     compute_sha256: $("#s-sha").checked,
     auto_resume: $("#s-autoresume").checked,
     proxy: $("#s-proxy").value.trim() || null,
     user_agent: $("#s-ua").value.trim() || s.engine.user_agent,
-    stall_timeout_secs: num("#s-stall", 30),
+    stall_timeout_secs: num("#s-stall", s.defaults.stall_timeout_secs),
     ipv4_only: $("#s-ipv4").checked,
     media_sign_in: signInChoice(),
   };
@@ -896,6 +921,8 @@ function bind() {
   };
   $("#s-signin").onchange = signInUI;
   $("#m-signin").onclick = openSignInSettings;
+  for (const id of Object.keys(speedPreferences)) $(id).addEventListener("input", updateSpeedRecommendation);
+  $("#s-use-recommended").onclick = useRecommendedSpeed;
   $("#btn-save-settings").onclick = saveSettings;
   $("#s-theme").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
