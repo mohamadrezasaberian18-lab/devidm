@@ -1,6 +1,18 @@
-# Devidm
+# <img src="brand/app-icons/devidm-dark-64.png" alt="" width="40" height="40" align="absmiddle"> Devidm
 
-Devidm is a Windows download manager with a Rust engine, a Tauri desktop window, a command-line client and a Chromium/Firefox extension. The source tree is based on v0.2.0.
+A Windows download manager with a Rust engine, a Tauri desktop app, a command-line client and a Chromium/Firefox extension. Drop links into a group, review duplicates, pause or resume the whole group, and inspect individual transfers.
+
+**[Download the Windows x64 installer](https://github.com/mohamadrezasaberian18-lab/devidm/releases/download/v0.4.0/Devidm_0.4.0_x64-setup.exe)** · [ZIP](https://github.com/mohamadrezasaberian18-lab/devidm/releases/download/v0.4.0/Devidm_0.4.0_x64.zip) · [SHA-256 checksums](https://github.com/mohamadrezasaberian18-lab/devidm/releases/download/v0.4.0/SHA256SUMS.txt) · [Release notes](https://github.com/mohamadrezasaberian18-lab/devidm/releases/tag/v0.4.0)
+
+Version 0.4.0 is a **manual update**. Close the previous version, including its tray icon, before running the installer. To run without installation, extract the entire ZIP and open `Devidm\devidm-app.exe`. Both builds use the same settings and download history for your Windows account. The Windows binaries are unsigned. The in-app update channel remains on the previous signed release.
+
+![Devidm showing a sample group, transfer speeds and download controls](docs/downloads.png)
+
+## Download speed
+
+Fresh installs run up to **six files at once** with **no speed cap**. A file starts with up to four connections. The engine adds connections as long as transfer speed improves, up to 32 per file. Downloads from the same host share that growth budget. Files that fit in the first response need only one request.
+
+Your saved preferences take priority on upgrade. Choose **Settings → Download speed → Use recommended** and then **Save changes** to apply the new file count, connection ceiling and speed limit. If you already see **Recommended**, these values are active. Changing the preset leaves your download folder, retry count, proxy, scheduling and verification options untouched. Files with an expected SHA-256 are always verified.
 
 ## Try the interface
 
@@ -37,8 +49,8 @@ The desktop app uses the system WebView2 runtime. The Rust client uses Windows S
 
 1. For a fresh download the engine requests up to the first MiB. A single-connection download requests the entire range. The first response supplies metadata and file data, including when a server ignores Range. Resumes use a one-byte probe to validate saved segments.
 2. Each worker writes at exact offsets through a reusable 512 KiB buffer. On Windows the engine marks the partial file sparse. Exclusive creation resolves simultaneous filename collisions. Final publication keeps existing files intact.
-3. Transfers start with up to four workers. A controller samples aggregate speed every 300 ms and lets new connections warm up before judging a change. It can double the count on near-linear gains, add half on smaller gains, or stop growing after consecutive misses. It checks again after about ten seconds. The desktop ceiling defaults to 16 connections, with a maximum of 32.
-4. Idle workers can take part of a long active range. When a server responds with 429 or 503, a worker can release its range to another worker. The last worker retries with backoff or reports the error. Global and per-file bandwidth limits use shared, cancellable token buckets.
+3. Transfers start with up to four workers. A controller samples aggregate speed every 200 ms and lets new connections warm up before judging a change. It can double the count on near-linear gains, add half on smaller gains, or stop growing after consecutive misses. It checks again after about ten seconds. The desktop and standalone CLI default to a ceiling of 32 connections per file. The manager divides a target of 32 connections across active files from each host. New transfers can lower the growth target of existing ones without interrupting their in-flight requests.
+4. Idle workers can take part of a long active range, down to 512 KiB per piece by default. The initial response delay helps the engine avoid a new request while the first ranges are still waiting for headers. When a server responds with 429 or 503, a worker can release its range to another worker. The last worker retries with backoff or reports the error. Global and per-file bandwidth limits use shared, cancellable token buckets.
 5. The engine saves segment offsets to `.devidm-meta` after syncing data. It checks the partial file length, coverage, ETag and Last-Modified before resume. A server without range support restarts interrupted files from zero. The final length and any expected SHA-256 must match before a file is marked complete.
 
 The queue manager validates an entire batch before allocating IDs, limits simultaneous downloads, and stores group membership with each task in `tasks.json`. A serialized writer combines pending saves and writes the file atomically. Active tasks emit progress twice a second. Pausing, removing, or failing work suppresses the successful-completion system action for that run.
@@ -122,25 +134,46 @@ It is deliberately narrower than the CLI, because the caller is an assistant rat
 
 ## Current verification
 
-On Windows x64, 88 Rust tests and 12 browser interface tests passed. Five optional network and media tests were skipped. A separate WebView2 test used the real desktop app, native messaging host and CLI to drop URLs, pause and restart the app, resume a group and verify the downloaded files. The interface tests simulate extension APIs for Chromium and Firefox. A separate Chromium test loaded the unpacked extension, dropped links into the popup and exercised capture with a local server. It simulated the native replies, verified a byte-exact fallback with one HTTP request and checked that a successful handoff cleared the browser copy.
+On Windows x64, 107 Rust tests and 13 browser interface tests passed. Eight optional live network and media tests were skipped. A separate WebView2 test used the real desktop app, native messaging host and CLI to drop URLs, pause and restart the app, resume a group and verify the downloaded files. It also saved the recommended speeds while retaining the custom directory and checksum setting. The interface tests simulate extension APIs for Chromium and Firefox. A separate Chromium test loaded the unpacked extension, dropped links into the popup and exercised capture with a local server. It simulated the native replies, verified a byte-exact fallback with one HTTP request and checked that a successful handoff cleared the browser copy.
 
 The unsigned local build was tested from both the extracted NSIS package and the extracted ZIP with a fresh data folder. Each copy downloaded four files as a group, matched their SHA-256 values, persisted its queue and exited cleanly. The WebView2 debug port stayed closed. These checks left the Windows installation and browser registration unchanged.
 
 ### Download timings on 2026-12-30
 
-The table shows median elapsed time over five runs per Windows release binary against the same loopback HTTP server. The test alternated binary order and allowed up to 16 connections unless indicated. Times include process startup and final disk sync. All 50 files passed an independent SHA-256 check outside the timed interval.
+The table shows median elapsed time over five runs per Windows x64 binary. We built the v0.3.0 CLI from its Git tag and tested it alongside the CLI extracted from the v0.4.0 installer. The test alternated their order against the same loopback HTTP server. Each used its own defaults, except for the single-connection case. Times include process startup and final disk sync. All 70 files passed an independent SHA-256 check outside the timed interval.
 
-| Local test | Baseline `c33ce88` | Updated CLI |
+| Single file | v0.3.0 | v0.4.0 |
 |---|---:|---:|
-| 192 KiB, 100 ms response delay | 245 ms | 138 ms |
-| 2 MiB, no byte ranges, 100 ms response delay | 242 ms | 134 ms |
-| 8 MiB, one connection, 100 ms response delay | 250 ms | 140 ms |
-| 40 MiB, 640 KiB/s per connection | 5,833 ms | 5,141 ms |
-| 256 MiB, unrestricted | 196 ms | 183 ms |
+| 192 KiB, 100 ms response delay | 251 ms | 152 ms |
+| 2 MiB, no byte ranges, 100 ms response delay | 244 ms | 135 ms |
+| 8 MiB, one connection, 100 ms response delay | 262 ms | 145 ms |
+| 32 MiB, 150 ms response delay | 370 ms | 370 ms |
+| 40 MiB, 640 KiB/s per connection | 5,839 ms | 3,242 ms |
+| 96 MiB, 1 MiB/s per connection | 7,858 ms | 4,196 ms |
+| 256 MiB, unrestricted | 216 ms | 202 ms |
 
-Reusing the first response saved a request in the first three cases. The capped test exercises how quickly workers adapt to the server. Internet transfers still depend on the host, network and local disk. To repeat the comparison, run `node scripts/benchmark.mjs path/to/baseline.exe path/to/devidm-cli.exe`. Supplying one binary also works.
+Reusing the first response saved a request in the first three cases. At 1 MiB/s per connection, 96 MiB took 47% less time. The 32 MiB case was unchanged. Actual internet transfers depend on the host, network, other downloads and disk speed.
 
-## Historical results from 2026-12-07
+### Group download timings
+
+The same packaged v0.4.0 desktop app ran each scenario three times with the previous limits and three times with the new defaults. The columns show median elapsed time. All 324 files matched their source byte for byte.
+
+| Local queue test | 3 files, up to 16 connections each | 6 files, up to 32 connections each |
+|---|---:|---:|
+| 24 small files, 100 ms response delay | 1,049 ms | 511 ms |
+| 12 files, no ranges, 2 MiB/s per file | 2,102 ms | 1,054 ms |
+| 12 small files, six server slots | 607 ms | 323 ms |
+| 6 segmented files, 2 MiB/s per connection | 2,092 ms | 1,060 ms |
+
+To repeat the tests, use the commands below from the repository root. The queue benchmark requires Windows, a built desktop app and its CLI in the same folder. Close the app and its tray instance first. The benchmark creates a separate profile under `target`.
+
+```powershell
+node scripts/benchmark.mjs path/to/previous.exe path/to/devidm-cli.exe
+node scripts/benchmark-queue.mjs target/release "3/16,default"
+```
+
+<details>
+<summary>Historical results from 2026-12-07</summary>
 
 **Automated tests: 31 passing** (`cargo test --workspace --exclude devidm-app`)
 - 13 unit tests: filename sanitizing and traversal, Content-Disposition/RFC 6266 parsing, Content-Range, segment planning, categories, and the connection controller (climbs to the cap when each connection is capped, stops after one step on a saturated line, stops near line capacity, re-probes later).
@@ -165,6 +198,8 @@ So Devidm runs at the line's full speed. Extra connections only help when the *s
 **Installer (0.2.0):** `dist/Devidm_0.2.0_x64-setup.exe` (NSIS, per-user, 3.45 MB, SHA-256 `0FDDD96FBC96FE9408A452A5E52CC9326FFE1B4C39B47AB47B67835CBEA74F48`). It now also installs `devidm-cli.exe` (CLI and MCP server). Smoke-tested from the release build: the app starts, the bundled CLI controls it, and the UI debug port stays closed in release builds. **The 0.2.0 installer itself was not run on a machine** (an install would replace the existing 0.1.0 and its data); the 0.1.0 installer verification below used the same NSIS configuration.
 
 **Installer (0.1.0, previous):** `dist/Devidm_0.1.0_x64-setup.exe` (NSIS, per-user, 2.41 MB, SHA-256 `29381d46…2d5ec9`), built from the final code above. The contents were checked with 7-Zip: app, `devidm-nmh.exe`, extension, uninstaller. It was installed silently (`/S`) on this machine: it creates the per-user install in `%LOCALAPPDATA%\Devidm`, a Start-menu shortcut and an uninstall entry, and the app launched and rendered correctly in its native window. **It is not code-signed**, so Windows SmartScreen will warn on first run.
+
+</details>
 
 ## Building and testing on Windows
 
@@ -196,7 +231,9 @@ Close any running Devidm window and tray instance before starting the desktop te
 
 To set up the extension, open Devidm → **Browser** → *Connect browsers* (writes per-user HKCU native-messaging keys). Then load `extension/` unpacked (Chromium) or as a temporary add-on (Firefox). The extension ID is fixed by the key in `manifest.json`: `jblbceieencnjmgcgmjgffhkckdfhdhb`.
 
-### Earlier verification from 2026-12-09
+<details>
+<summary>Earlier verification from 2026-12-09 through 2026-12-12</summary>
+
 | Feature | Verified how |
 |---|---|
 | Clipboard prompt (file links) | Unit tests for detection; real app: copied a link, clicked **Download now** with a real mouse click, 8 MB file downloaded, SHA-256 identical; **Add to queue** created a paused task; repeat copy showed no prompt |
@@ -218,12 +255,15 @@ To set up the extension, open Devidm → **Browser** → *Connect browsers* (wri
 Run the real-network tests with `DEVIDM_MEDIA_TEST_DIR=<scratch folder> cargo test -p devidm-engine --test media_real -- --ignored --test-threads=1`.
 `DEVIDM_DATA_DIR` moves the app's data folder (used for isolated tests). `DEVIDM_DEBUG_PORT` (debug builds only) opens the UI debug port.
 
+</details>
+
 ## Current limits
 
 - The app targets Windows. Other operating systems need a local IPC implementation.
+- Optional video sign-in supports Firefox and a local cookies file. Live recording through a proxy requires HTTP. The IPv4-only preference applies to direct file transfers.
 - Direct file transfers support HTTP(S). Torrent, magnet, FTP/SFTP and mirrors are outside the current engine.
 - Media extraction uses the optional local tools. Authenticated media and DRM-protected streams are unsupported.
-- The extension is loaded from its folder. It has no store listing. Local packages have no Windows code signature.
+- The extension is loaded from its folder. It has no store listing. The Windows binaries for this release have no Authenticode signature.
 - The browser preview simulates file transfers. Native file opening, browser registration, system power actions and update installation need the desktop app.
 
 ## Identity and motion
@@ -234,8 +274,10 @@ The startup animation lasts about 750 ms before fading out. Click to skip or cha
 
 ## Updates
 
-Settings › Updates checks GitHub Releases (`releases/latest/download/latest.json`) on start (switchable) and on demand. It never installs without a click; before installing it pauses running downloads, which resume afterwards. Update packages are signed (minisign, Tauri updater); the public key is compiled into the app, and a package whose signature does not verify is refused before anything runs.
+Devidm checks the [signed update feed](https://github.com/mohamadrezasaberian18-lab/devidm/releases/latest/download/latest.json) on startup and on demand under **Settings → Updates**. You can disable automatic checks. Installing an update requires a click. The app verifies the package against the public key built into Devidm before running the installer.
 
-**Publishing a release** (maintainer): bump the version in `tauri.conf.json`, `Cargo.toml` and `package.json`, run `node scripts/make-release.mjs "release notes"`, then create a GitHub release tagged `v<version>` and upload the three files in `dist/` (installer, `.sig`, `latest.json`). The private key is `%USERPROFILE%\.devidm-keys\updater.key` (not in the repo, no password): **back it up**. If it is lost, installed apps can never accept another update and users must reinstall manually.
+The 0.4.0 installer is distributed manually. The signatures and feed of previous releases remain unchanged. Install 0.4.0 from its [GitHub release](https://github.com/mohamadrezasaberian18-lab/devidm/releases/tag/v0.4.0).
 
-Verified with a local feed and a signed test build 0.2.1: the 0.2.0 app detects the update, downloads it and the signature verifies; a package with one byte altered is rejected (`The signature verification failed`); a feed with the same version reports up to date; the Settings UI shows the result. **Not verified:** actually running the downloaded installer to replace the app, and a real GitHub-hosted feed (no release is published yet). Versions before 0.2.0 have no updater, so 0.2.0 must be installed manually once.
+### Publishing a signed update
+
+Keep the version in the Cargo workspace, Tauri configuration, extension manifest, npm package and lockfiles in sync. Run `node scripts/make-release.mjs "release notes"` with the original updater signing key available outside the repository. Publish the installer, its matching `.sig` and `latest.json` together under the corresponding `v<version>` tag. Verify the signature and public feed before announcing the update. The public key must match the one previous installations trust. Keep private keys and passwords out of the repository and release assets.
