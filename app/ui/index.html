@@ -138,12 +138,33 @@
           </div>
           <div class="card">
             <h3>Network</h3>
-            <div class="field"><label for="s-proxy">Proxy (blank = system proxy)</label><input id="s-proxy" type="text" placeholder="http://host:8080 or socks5://host:1080" spellcheck="false" /></div>
+            <div class="field"><label for="s-proxy">Proxy (blank = system proxy)</label><input id="s-proxy" type="text" placeholder="http://host:8080 or socks5://host:1080" spellcheck="false" /><p class="fine">This proxy also applies to media downloads. Recording a live stream requires an HTTP proxy when a proxy is set.</p></div>
             <div class="field"><label for="s-ua">User agent</label><input id="s-ua" type="text" spellcheck="false" /></div>
             <div class="grid2">
               <div class="field"><label for="s-stall">Stall timeout (seconds)</label><input id="s-stall" type="number" min="5" max="600" /></div>
               <div class="toggle-row compact"><div><b><label for="s-ipv4">IPv4 only</label></b></div><input type="checkbox" class="switch" id="s-ipv4" /></div>
             </div>
+          </div>
+          <div class="card" id="signin-card">
+            <h3>Video sign-in</h3>
+            <p class="fine card-intro">For videos that require your account, choose a sign-in source. Leave it off for public videos.</p>
+            <div class="field"><label for="s-signin">Use the sign-in from</label>
+              <select id="s-signin">
+                <option value="off">Off</option>
+                <option value="firefox">Firefox</option>
+                <option value="file">A cookies.txt file</option>
+              </select></div>
+            <div class="field hidden" id="s-cookies-field"><label for="s-cookies">Cookies file (cookies.txt, Netscape format)</label><div class="row"><input id="s-cookies" type="text" spellcheck="false" placeholder="Full path to the exported file" /><button class="ghost" id="s-cookies-pick">Browse</button></div></div>
+            <p class="fine" id="s-signin-note"></p>
+            <p class="fine">Downloads requested by an AI assistant through MCP never use your sign-in.</p>
+          </div>
+          <div class="card" id="tools-card">
+            <h3>Video tools</h3>
+            <div id="tools-status" class="status-grid"></div>
+            <div class="bar hidden" id="tools-bar"><i></i></div>
+            <div class="row gap"><button class="primary" id="tools-install">Install or update</button><span class="fine" id="tools-step"></span></div>
+            <p class="error-text hidden" id="tools-error"></p>
+            <p class="fine" id="tools-note">yt-dlp fetches media, FFmpeg merges and converts it, and Deno helps identify available formats. The app checks each download against the publisher’s checksum. Allow about 275 MB for the tools.</p>
           </div>
           <div class="card">
             <h3>Schedule</h3>
@@ -303,7 +324,7 @@
       </div>
       <div class="media-box hidden" id="m-tools">
         <b>Video tools needed</b>
-        <p class="fine" id="mt-text">Devidm uses yt-dlp and FFmpeg to download video. They install into Devidm's own folder (about 200 MB), and each file is checked against its publisher's checksum first.</p>
+        <p class="fine" id="mt-text">Devidm uses yt-dlp, FFmpeg and Deno to download video. They install into Devidm's own folder (about 275 MB to download), and each file is checked against its publisher's checksum first.</p>
         <div class="bar hidden" id="mt-bar"><i></i></div>
         <div class="row gap"><button class="primary small" id="mt-install" type="button">Install video tools</button><span class="fine" id="mt-step"></span></div>
       </div>
@@ -331,6 +352,7 @@
         <div class="field" id="m-sha-field"><label for="m-sha">Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verify the file after download" spellcheck="false" /></div>
       </details>
       <p class="error-text hidden" id="m-error" role="alert"></p>
+      <div class="row gap hidden" id="m-signin-row"><button class="ghost small" id="m-signin" type="button">Set up video sign-in</button></div>
     </div>
     <div class="modal-actions">
       <label class="check"><input type="checkbox" class="switch" id="m-paused" /> Add paused</label>

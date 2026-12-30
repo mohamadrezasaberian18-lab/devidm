@@ -108,7 +108,7 @@ function openAdd(prefill = {}) {
   $("#m-dir").value = ""; $("#m-sha").value = ""; $("#m-conns").value = "";
   $("#m-paused").checked = false;
   $("#m-file-opts").open = !!prefill.file_name;
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   $("#m-conns").placeholder = `Auto (up to ${state.settings?.engine.connections_per_download || 16})`;
   $("#m-dir").placeholder = state.settings?.engine.organize_by_category ? "Automatic (by category)" : state.settings?.engine.download_dir || "Default folder";
   pendingHeaders = prefill.headers || [];
@@ -289,7 +289,7 @@ function acceptLinks(raw, source, groupId = null) {
 
 async function submitAdd() {
   if (submitting || !$("#modal").open || $("#m-ok").disabled) return;
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   const v = $("#m-url").value.trim();
   if (!media && !hf && (HF_PAGE.test(v) || HF_BARE.test(v))) return openHf();
   if (!hf && !$("#m-hf").classList.contains("hidden")) return mErr("Enter a Hugging Face model address or edit the links above.");
@@ -378,7 +378,7 @@ function hideDrop() {
 function bindLinks() {
   $("#m-url").addEventListener("input", () => {
     addSession++;
-    $("#m-error").classList.add("hidden");
+    mErrClear();
     resetMedia();
     reviewLinks();
   });

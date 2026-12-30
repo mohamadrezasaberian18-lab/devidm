@@ -151,6 +151,8 @@
       case "set_task_limits": task.speedLimit = args.speedLimitKbps; task.connectionLimit = args.connections; return;
       case "refresh_url": task.url = args.url; task.host = new URL(args.url).hostname; task.status = "queued"; changed(task); return;
       case "take_add_prompts": return [];
+      case "media_tools_status": return { yt_dlp: false, ffmpeg: false, js_runtime: null, can_install: true };
+      case "media_install_tools": throw "Open the desktop app to install video tools.";
       case "get_settings": return structuredClone(settings);
       case "save_settings": Object.assign(settings, structuredClone(args)); return;
       case "app_version": return "preview";
@@ -173,7 +175,7 @@
     core: { invoke },
     event: { listen: async (name, fn) => { listeners.set(name, fn); return () => listeners.delete(name); } },
     window: { getCurrentWindow: () => null },
-    dialog: { open: async () => settings.engine.download_dir, ask: async msg => confirm(msg) },
+    dialog: { open: async options => options?.directory ? settings.engine.download_dir : null, ask: async msg => confirm(msg) },
   };
   const preview = document.createElement("span");
   preview.className = "badge";

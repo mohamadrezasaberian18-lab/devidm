@@ -193,7 +193,7 @@ fn call_tool(name: &str, a: &Value, be: Backend) -> Result<Value, String> {
             }
             be("add", args)
         }
-        "inspect_video" => be("media_inspect", json!({ "url": check_url(s_arg(a, "url").ok_or("url is required")?)?, "playlist": false })),
+        "inspect_video" => be("media_inspect", json!({ "url": check_url(s_arg(a, "url").ok_or("url is required")?)?, "playlist": false, "source": "mcp" })),
         "download_video" => {
             let url = check_url(s_arg(a, "url").ok_or("url is required")?)?;
             let mut args = json!({ "url": url, "source": "mcp" });
@@ -371,6 +371,17 @@ mod tests {
             assert!(is_error(&r), "{args}");
             assert!(calls.iter().all(|(o, _)| o != "add"), "{args} reached the app");
         }
+    }
+
+    /// The app never uses the user's video sign-in for requests labelled "mcp".
+    #[test]
+    fn video_requests_are_labelled_so_they_never_use_the_sign_in() {
+        let (_, calls) = tool("inspect_video", json!({"url": "https://example.com/v"}));
+        let ins = calls.iter().find(|(o, _)| o == "media_inspect").unwrap();
+        assert_eq!(ins.1["source"], "mcp");
+        let (_, calls) = tool("download_video", json!({"url": "https://example.com/v"}));
+        let add = calls.iter().find(|(o, _)| o == "video_add").unwrap();
+        assert_eq!(add.1["source"], "mcp");
     }
 
     #[test]

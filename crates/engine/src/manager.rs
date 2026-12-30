@@ -6,7 +6,7 @@ use crate::fsutil::{atomic_write, sanitize_filename};
 use crate::hf;
 use crate::job::{self, JobConfig, JobShared, Phase, Segment};
 use crate::limiter::RateLimiter;
-use crate::media::{self, MediaSpec, Tools};
+use crate::media::{self, MediaSpec, SignIn, Tools};
 use crate::probe::{parse_url, ProbeInfo};
 use crate::{build_client, ClientOptions};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,13 @@ pub struct Settings {
     pub proxy: Option<String>,
     pub ipv4_only: bool,
     pub stall_timeout_secs: u64,
+    /// Video sites: use the user's own sign-in (from a browser or a cookies file). Off by default.
+    pub media_sign_in: SignIn,
 }
+
+/// Downloads queued by an AI assistant through the MCP server carry this source. They never use
+/// the user's video sign-in: an assistant must not be able to make signed-in requests to sites.
+pub const ASSISTANT_SOURCE: &str = "mcp";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -52,6 +58,7 @@ impl Default for Settings {
             proxy: None,
             ipv4_only: false,
             stall_timeout_secs: 30,
+            media_sign_in: SignIn::Off,
         }
     }
 }
@@ -76,6 +83,15 @@ impl Settings {
             proxy: self.proxy.clone(),
             ipv4_only: self.ipv4_only,
             ..Default::default()
+        }
+    }
+
+    /// The video sign-in a request from `source` may use.
+    fn sign_in_for(&self, source: Option<&str>) -> SignIn {
+        if source == Some(ASSISTANT_SOURCE) {
+            SignIn::Off
+        } else {
+            self.media_sign_in.clone()
         }
     }
 }
@@ -481,6 +497,8 @@ impl Manager {
 
     pub fn set_settings(&self, mut s: Settings) -> crate::Result<()> {
         s.normalize();
+        s.media_sign_in.validate().map_err(EngineError::Media)?;
+        media::Proxy::from_setting(s.proxy.as_deref()).map_err(EngineError::Media)?;
         let client = build_client(&s.client_options())?;
         let bytes = serde_json::to_vec_pretty(&s).expect("serialize settings");
         {
@@ -916,6 +934,8 @@ impl Manager {
                         temp,
                         limit,
                         e.rec.headers.clone(),
+                        settings.sign_in_for(e.rec.source.as_deref()),
+                        settings.proxy.clone(),
                         e.shared.clone(),
                         token,
                         stopped,
@@ -946,12 +966,15 @@ impl Manager {
                 st.was_busy = true;
             }
         }
-        for (id, spec, url, dir, temp, limit, headers, shared, token, stopped) in media_start {
+        for (id, spec, url, dir, temp, limit, headers, sign_in, proxy, shared, token, stopped) in media_start {
             let m = self.clone();
             let tools = Tools::locate(&self.inner.data_dir);
             tokio::spawn(async move {
                 let _stopped = stopped;
-                let res = media::run(&tools, &url, &spec, &dir, &temp, limit, &headers, shared.clone(), token).await;
+                let res = media::run(
+                    &tools, &url, &spec, &dir, &temp, limit, &headers, &sign_in, proxy.as_deref(), shared.clone(), token,
+                )
+                .await;
                 m.finish(id, &shared, res);
             });
         }
@@ -1120,10 +1143,13 @@ impl Manager {
         Tools::locate(&self.inner.data_dir)
     }
 
-    /// Ask yt-dlp what a link offers, without downloading it.
-    pub async fn media_inspect(&self, url: &str, playlist: bool) -> crate::Result<media::MediaInfo> {
+    /// Ask yt-dlp what a link offers, without downloading it. `source` is who asked ("manual",
+    /// "cli", [`ASSISTANT_SOURCE`]…); it decides whether the video sign-in may be used.
+    pub async fn media_inspect(&self, url: &str, playlist: bool, source: Option<&str>) -> crate::Result<media::MediaInfo> {
         let url = parse_url(url)?;
-        media::inspect(&self.media_tools(), url.as_str(), playlist).await
+        let settings = self.settings();
+        let sign_in = settings.sign_in_for(source);
+        media::inspect(&self.media_tools(), url.as_str(), playlist, &sign_in, settings.proxy.as_deref()).await
     }
 
     /// List a Hugging Face repository and the choices it offers (nothing is downloaded).
@@ -1271,5 +1297,39 @@ mod tests {
         assert_ne!(normalize_url("https://example.com/a.zip?x=1"), normalize_url("https://example.com/a.zip?x=2"));
         assert_eq!(normalize_url("not a url"), None);
         assert_eq!(normalize_url("ftp://example.com/a.zip"), None);
+    }
+
+    #[test]
+    fn assistant_requests_never_use_the_video_sign_in() {
+        use super::{Settings, SignIn, ASSISTANT_SOURCE};
+        let firefox = SignIn::Browser { browser: "firefox".into() };
+        let s = Settings { media_sign_in: firefox.clone(), ..Default::default() };
+        assert_eq!(s.sign_in_for(Some(ASSISTANT_SOURCE)), SignIn::Off);
+        for source in [None, Some("manual"), Some("clipboard"), Some("cli"), Some("chrome")] {
+            assert_eq!(s.sign_in_for(source), firefox, "{source:?}");
+        }
+        assert_eq!(Settings::default().sign_in_for(Some("manual")), SignIn::Off, "off unless turned on");
+        // Settings files written before this option existed still load, with sign-in off.
+        let old: Settings = serde_json::from_str(r#"{"max_concurrent": 2}"#).unwrap();
+        assert_eq!(old.media_sign_in, SignIn::Off);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_the_video_tools_cannot_use_is_not_saved() {
+        let dir = std::env::temp_dir().join(format!("devidm-proxy-setting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = super::Manager::open(&dir).unwrap();
+        let mut s = m.settings();
+        for bad in ["ftp://host:21", "http://host:8080 --exec calc", "http://host:8080/path"] {
+            s.proxy = Some(bad.into());
+            let e = m.set_settings(s.clone()).expect_err(bad).to_string();
+            assert!(e.contains("Settings › Network"), "{bad}: {e}");
+            assert_eq!(m.settings().proxy, None, "nothing saved");
+        }
+        s.proxy = Some("socks5://127.0.0.1".into());
+        m.set_settings(s).unwrap();
+        assert_eq!(m.settings().proxy.as_deref(), Some("socks5://127.0.0.1"));
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

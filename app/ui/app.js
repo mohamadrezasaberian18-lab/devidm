@@ -294,8 +294,8 @@ const DIAG = {
   checksum: ["The file didn't match its expected SHA-256", ["The file may be corrupted or tampered with. It was not marked complete. Retry, or verify the checksum you entered."]],
   size_mismatch: ["The server sent the wrong amount of data", ["Retry the download. If it repeats, the server is misreporting the file size."]],
   http: ["The server returned an error", ["Server-side (5xx) errors are usually temporary — retry later."]],
-  media: ["The video site refused or changed", ["Sites change often. Updating the video tools (New download → Video & audio options → Install video tools) fixes most extraction errors.", "Private, members-only or region-locked videos can't be downloaded without signing in, which Devidm doesn't do yet."]],
-  media_tools_missing: ["Video tools are not installed", ["Open New download, press “Video & audio options”, then “Install video tools”. Your download stays in the list and will retry."]],
+  media: ["The video site refused or changed", ["Sites change often. Updating the video tools (Settings › Video tools › Install or update) fixes most extraction errors.", "A bot check (“confirm you’re not a bot”), members-only or age-restricted video needs a signed-in account: turn on Settings › Video sign-in, then press Retry. Private and region-locked videos can't be downloaded."]],
+  media_tools_missing: ["Video tools are not installed", ["Open Settings › Video tools and press “Install or update”. Your download stays in the list and will retry."]],
   drm: ["This video is DRM-protected", ["DRM-protected streams (for example Netflix or Disney+) are encrypted on purpose. Devidm does not bypass DRM, so this can't be downloaded."]],
 };
 
@@ -446,8 +446,14 @@ const mErr = (msg) => {
   const e = $("#m-error");
   e.textContent = msg;
   e.classList.remove("hidden");
-  e.scrollIntoView({ block: "nearest" });
+  const signIn = String(msg).includes("Video sign-in");
+  $("#m-signin-row").classList.toggle("hidden", !signIn);
+  (signIn ? $("#m-signin-row") : e).scrollIntoView({ block: "nearest" });
 };
+function mErrClear() {
+  $("#m-error").classList.add("hidden");
+  $("#m-signin-row").classList.add("hidden");
+}
 
 function resetMedia() {
   media = null; hf = null;
@@ -464,7 +470,7 @@ function resetMedia() {
 async function fetchMedia() {
   const urls = reviewed.map(row => row.url);
   const session = ++addSession;
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   if (urls.length !== 1 || !/^https?:\/\//i.test(urls[0])) return mErr("Paste one video address first.");
   $("#m-ok").disabled = true;
   const st = await invoke("media_tools_status").catch(() => null);
@@ -473,7 +479,7 @@ async function fetchMedia() {
     $("#m-ok").disabled = !chosenLinks().length;
     $("#m-tools").classList.remove("hidden");
     $("#mt-install").classList.toggle("hidden", !st?.can_install);
-    if (st && !st.can_install) $("#mt-text").textContent = "Install yt-dlp and FFmpeg and make sure they are on your PATH.";
+    if (st && !st.can_install) $("#mt-text").textContent = "Install yt-dlp, FFmpeg and Deno and make sure they are on your PATH.";
     return;
   }
   const btn = $("#m-media-fetch");
@@ -499,7 +505,8 @@ function showMedia(info, st) {
   $("#m-sha-field").classList.add("hidden");
   $("#mm-title").textContent = info.title;
   $("#mm-sub").textContent = [info.uploader, info.duration_secs ? duration(info.duration_secs) : null, info.extractor].filter(Boolean).join(" · ")
-    + (st.ffmpeg ? "" : " — FFmpeg is missing, so separate video and audio can't be merged");
+    + (st.ffmpeg ? "" : " — FFmpeg is missing, so separate video and audio can't be merged")
+    + (/^youtube/i.test(info.extractor) && !st.js_runtime ? " — Deno is missing, so YouTube may offer fewer qualities (Settings › Video tools)" : "");
   const q = $("#mm-quality");
   q.innerHTML = "";
   for (const p of info.presets) {
@@ -578,7 +585,7 @@ function openHf() {
 
 async function fetchHf() {
   const v = $("#m-url").value.trim();
-  $("#m-error").classList.add("hidden");
+  mErrClear();
   if (!(HF_PAGE.test(v) || HF_BARE.test(v))) return mErr("Paste a Hugging Face model address first (huggingface.co/owner/name).");
   const session = ++addSession;
   const btn = $("#mh-list");
@@ -669,6 +676,14 @@ async function loadSettings() {
   $("#s-ua").value = e.user_agent;
   $("#s-stall").value = e.stall_timeout_secs;
   $("#s-ipv4").checked = e.ipv4_only;
+  const si = e.media_sign_in || { kind: "off" };
+  const choice = si.kind === "browser" ? si.browser : si.kind === "cookies_file" ? "file" : "off";
+  const sel = $("#s-signin");
+  // A browser set outside this screen (settings.json) is kept rather than silently dropped.
+  if (![...sel.options].some((o) => o.value === choice)) sel.add(new Option(choice, choice));
+  sel.value = choice;
+  $("#s-cookies").value = si.kind === "cookies_file" ? si.path : "";
+  signInUI();
   $("#s-sched").checked = a.schedule.enabled;
   $("#s-sched-start").value = a.schedule.start;
   $("#s-sched-stop").value = a.schedule.stop;
@@ -699,6 +714,7 @@ async function saveSettings() {
     user_agent: $("#s-ua").value.trim() || s.engine.user_agent,
     stall_timeout_secs: num("#s-stall", 30),
     ipv4_only: $("#s-ipv4").checked,
+    media_sign_in: signInChoice(),
   };
   const app = { ...s.app,
     theme: $("#s-theme button.on")?.dataset.v || "dark",
@@ -712,6 +728,57 @@ async function saveSettings() {
   if (!await call("save_settings", { engine, app })) return;
   await loadSettings();
   toast("Settings saved");
+}
+
+const SIGNIN_NOTES = {
+  off: "Video requests use no saved sign-in.",
+  firefox: "Use your own Firefox sign-in when looking up or downloading a video.",
+  file: "Choose your own cookies.txt file. Keep it private and replace it when your session expires.",
+};
+function signInUI() {
+  const v = $("#s-signin").value;
+  $("#s-cookies-field").classList.toggle("hidden", v !== "file");
+  $("#s-signin-note").textContent = SIGNIN_NOTES[v] || SIGNIN_NOTES.firefox;
+}
+function signInChoice() {
+  const v = $("#s-signin").value;
+  if (v === "off") return { kind: "off" };
+  if (v === "file") return { kind: "cookies_file", path: $("#s-cookies").value.trim() };
+  return { kind: "browser", browser: v };
+}
+async function openSignInSettings() {
+  closeAdd();
+  await showView("settings");
+  requestAnimationFrame(() => { $("#signin-card").scrollIntoView({ block: "center" }); $("#s-signin").focus(); });
+}
+
+/* ---------- video tools (settings) ---------- */
+async function loadTools() {
+  const st = await invoke("media_tools_status").catch(() => null);
+  if (!st) return;
+  const deno = st.js_runtime === "deno" ? "Installed" : st.js_runtime ? `Using ${st.js_runtime === "node" ? "Node.js" : st.js_runtime}` : "Missing";
+  const rows = [["yt-dlp", st.yt_dlp ? "Installed" : "Missing", st.yt_dlp], ["FFmpeg", st.ffmpeg ? "Installed" : "Missing", st.ffmpeg], ["Deno", deno, !!st.js_runtime]];
+  $("#tools-status").innerHTML = rows.map(([k, v, ok]) => `<div class="${ok ? "ok" : ""}"><span>${esc(k)}</span><span>${esc(v)}</span></div>`).join("");
+  $("#tools-install").classList.toggle("hidden", !st.can_install);
+  if (!st.can_install) $("#tools-note").textContent = "Install yt-dlp, FFmpeg and Deno and make sure they are on your PATH.";
+}
+async function installToolsFromSettings() {
+  const btn = $("#tools-install");
+  btn.disabled = true; busy(btn, "Installing…");
+  $("#tools-error").classList.add("hidden");
+  $("#tools-bar i").style.width = "0%";
+  $("#tools-bar").classList.remove("hidden");
+  try {
+    await invoke("media_install_tools");
+    toast("Video tools are up to date");
+  } catch (e) {
+    $("#tools-error").textContent = String(e);
+    $("#tools-error").classList.remove("hidden");
+  }
+  btn.disabled = false; btn.textContent = "Install or update";
+  $("#tools-bar").classList.add("hidden");
+  $("#tools-step").textContent = "";
+  loadTools();
 }
 
 /* ---------- browser view ---------- */
@@ -760,7 +827,7 @@ async function showView(name) {
     else n.removeAttribute("aria-current");
   }
   if (name === "browser") loadBrowser();
-  if (name === "settings") await loadSettings().catch(e => toast(String(e)));
+  if (name === "settings") await Promise.all([loadSettings(), loadTools()]).catch(e => toast(String(e)));
   if (name === "downloads") requestAnimationFrame(drawChart);
 }
 
@@ -808,6 +875,7 @@ function bind() {
   $("#m-hf-fetch").onclick = openHf;
   $("#mh-list").onclick = fetchHf;
   $("#mt-install").onclick = installMediaTools;
+  $("#tools-install").onclick = installToolsFromSettings;
   const motionUI = () => {
     const m = DEVIDM_BRAND.motion;
     $$("#s-motion button").forEach((b) => b.classList.toggle("on", b.dataset.v === m.setting()));
@@ -822,6 +890,12 @@ function bind() {
   $("#s-intro").onchange = (e) => localStorage.setItem("devidm.intro", e.target.checked ? "on" : "off");
   $("#m-dir-pick").onclick = async () => { const d = await T.dialog.open({ directory: true }); if (d) $("#m-dir").value = d; };
   $("#s-dir-pick").onclick = async () => { const d = await T.dialog.open({ directory: true }); if (d) $("#s-dir").value = d; };
+  $("#s-cookies-pick").onclick = async () => {
+    const f = await T.dialog.open({ title: "Choose a cookies.txt file", filters: [{ name: "Cookies file", extensions: ["txt"] }, { name: "All files", extensions: ["*"] }] });
+    if (f) $("#s-cookies").value = f;
+  };
+  $("#s-signin").onchange = signInUI;
+  $("#m-signin").onclick = openSignInSettings;
   $("#btn-save-settings").onclick = saveSettings;
   $("#s-theme").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
@@ -948,8 +1022,11 @@ async function init() {
   loadBrowser();
   dismissSplash();
   await listen("devidm://media-tools", ({ payload: p }) => {
-    $("#mt-step").textContent = p.total ? `${p.step} · ${bytes(p.done)} of ${bytes(p.total)}` : p.step;
-    if (p.total) $("#mt-bar i").style.width = `${Math.min(100, (p.done / p.total) * 100)}%`;
+    // The dialog and Settings › Video tools both show install progress; only one is on screen.
+    for (const k of ["mt", "tools"]) {
+      $(`#${k}-step`).textContent = p.total ? `${p.step} · ${bytes(p.done)} of ${bytes(p.total)}` : p.step;
+      if (p.total) $(`#${k}-bar i`).style.width = `${Math.min(100, (p.done / p.total) * 100)}%`;
+    }
   });
 
   // Speed history + chart at a steady 2 Hz; drawer refresh while open.
