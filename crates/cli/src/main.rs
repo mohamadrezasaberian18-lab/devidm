@@ -117,7 +117,7 @@ async fn cmd_get(mut args: impl Iterator<Item = String>) {
             }
         })
     };
-    let limiter = Arc::new(RateLimiter::new(limit * 1024));
+    let limiter = Arc::new(RateLimiter::new(limit.saturating_mul(1024)));
     let started = Instant::now();
     let res = job::run(&client, &cfg, shared.clone(), resume, cancel, vec![limiter]).await;
     reporter.abort();

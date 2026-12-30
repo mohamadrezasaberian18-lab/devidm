@@ -14,13 +14,13 @@ DEVIDM_BRAND.mount(); // fills every [data-logo] placeholder (title bar, splash,
 const BOOT_AT = performance.now();
 const reducedMotion = () => DEVIDM_BRAND.motion.effective() === "reduced";
 const introEnabled = () => localStorage.getItem("devidm.intro") !== "off";
-const INTRO_MS = 1800; // the logo animation takes about 1.7 s
+const INTRO_MS = 750;
 
 /** Fade the start-up screen out once the app is ready (and the intro has had its moment). */
 function dismissSplash() {
   const s = $("#splash");
   if (!s || s.classList.contains("out")) return;
-  const hold = !introEnabled() ? 0 : reducedMotion() ? 250 : Math.max(0, INTRO_MS - (performance.now() - BOOT_AT));
+  const hold = !introEnabled() ? 0 : reducedMotion() ? 0 : Math.max(0, INTRO_MS - (performance.now() - BOOT_AT));
   setTimeout(() => {
     s.classList.add("out");
     setTimeout(() => s.classList.add("gone"), 600);
@@ -88,10 +88,11 @@ function bytes(n) {
 const speed = (n) => `${bytes(n)}/s`;
 function duration(s) {
   if (s == null || !isFinite(s)) return "—";
-  if (s < 60) return `${Math.max(1, Math.round(s))}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86400)}d ${Math.round((s % 86400) / 3600)}h`;
+  s = Math.max(1, Math.round(s));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
 function when(ts) {
   if (!ts) return "";
@@ -99,10 +100,32 @@ function when(ts) {
   const sameDay = d.toDateString() === now.toDateString();
   return sameDay ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
-const pct = (t) => (t.total ? Math.min(100, (t.downloaded / t.total) * 100) : t.status === "completed" ? 100 : 0);
+const pct = t => t.status === "completed" ? 100
+  : t.total ? Math.min(100, t.downloaded / t.total * 100) : t.fileProgress || 0;
 
 /* ---------- icons ---------- */
 const ICON = {
+  all: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  download: '<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>',
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>',
+  waiting: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>',
+  complete: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>',
+  alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5m0 3.5h.01"/></svg>',
+  layers: '<svg viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8l10-5ZM2 12.5l10 5 10-5m-20 4.5 10 5 10-5"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
+  down: '<svg viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></svg>',
+  link: '<svg viewBox="0 0 24 24"><path d="m10 14 4-4M7.5 10.5l-3 3a4.25 4.25 0 0 0 6 6l3-3m3-3 3-3a4.25 4.25 0 0 0-6-6l-3 3"/></svg>',
+  menu: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+  more: '<svg viewBox="0 0 24 24" class="dots"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>',
+  clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  gauge: '<svg viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3zm9-4 5-5"/></svg>',
+  activity: '<svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>',
+  close: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>',
+  globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 4 5 14 0 18M12 3c-5 4-5 14 0 18"/></svg>',
+  settings: '<svg viewBox="0 0 24 24"><path d="m9.5 4 .5-2h4l.5 2 2.5 1.5 2-.5 2 3.5-1.5 1.7v3.6l1.5 1.7-2 3.5-2-.5-2.5 1.5-.5 2h-4l-.5-2L7 18.5l-2 .5-2-3.5 1.5-1.7v-3.6L3 8.5 5 5l2 .5L9.5 4Z"/><circle cx="12" cy="12" r="3.3"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1 1-5ZM14 6l4 4"/></svg>',
+  info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9h.01"/></svg>',
   Video: '<svg viewBox="0 0 24 24"><rect x="3.5" y="6" width="12" height="12" rx="2.5"/><path d="m15.5 10.5 5-3v9l-5-3"/></svg>',
   Music: '<svg viewBox="0 0 24 24"><path d="M9 17.5V6l10-2v11.5"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/></svg>',
   Archives: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M12 4v3m0 2v2m0 2v2"/></svg>',
@@ -121,6 +144,8 @@ const ICON = {
 };
 const CATEGORIES = ["Video", "Music", "Archives", "Documents", "Programs", "Images", "Models", "Other"];
 
+for (const el of $$("[data-icon]")) el.innerHTML = ICON[el.dataset.icon];
+
 /* ---------- state ---------- */
 const state = {
   tasks: new Map(),
@@ -128,6 +153,11 @@ const state = {
   category: null,
   query: "",
   selected: null,
+  checked: new Set(),
+  collapsed: new Set(),
+  sort: "added",
+  direction: -1,
+  view: "downloads",
   history: new Array(120).fill(0),
   totalSpeed: 0,
   settings: null,
@@ -139,158 +169,113 @@ function toast(msg) {
   el.className = "toast";
   el.textContent = msg;
   $("#toasts").appendChild(el);
+  if ($("#toasts").childElementCount > 3) $("#toasts").firstElementChild.remove();
   setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 300); }, 3200);
 }
 async function call(cmd, args) {
-  try { return await invoke(cmd, args); } catch (e) { toast(String(e)); throw e; }
-}
-
-/* ---------- list ---------- */
-function matches(t) {
-  const f = state.filter;
-  if (f === "active" && t.status !== "downloading") return false;
-  if (f === "waiting" && !["paused", "queued"].includes(t.status)) return false;
-  if (f === "completed" && t.status !== "completed") return false;
-  if (f === "failed" && t.status !== "failed") return false;
-  if (state.category && t.category !== state.category) return false;
-  if (state.query) {
-    const q = state.query.toLowerCase();
-    if (!(t.name.toLowerCase().includes(q) || t.host.toLowerCase().includes(q) || t.url.toLowerCase().includes(q))) return false;
+  try {
+    await invoke(cmd, args);
+    return true;
+  } catch (e) {
+    toast(String(e));
+    return false;
   }
-  return true;
-}
-
-function statusText(t) {
-  switch (t.status) {
-    case "downloading":
-      if (t.phase === "probing") return "Connecting";
-      if (t.phase === "verifying") return "Verifying";
-      if (t.phase === "finalizing") return "Finishing";
-      return `${t.connections} connection${t.connections === 1 ? "" : "s"}`;
-    case "queued": return "Queued";
-    case "paused": return "Paused";
-    case "completed": return t.checksum_verified ? "Verified" : `Completed ${when(t.completed_at)}`;
-    case "failed": return t.error_code === "link_expired" ? "Link expired" : "Failed";
-  }
-  return t.status;
-}
-
-function rowHTML(t) {
-  const primary =
-    t.status === "downloading" || t.status === "queued" ? `<button data-act="pause" title="Pause">${ICON.pause}</button>`
-    : t.status === "paused" ? `<button data-act="resume" title="Resume">${ICON.play}</button>`
-    : t.status === "failed" ? `<button data-act="resume" title="Retry">${ICON.retry}</button>`
-    : `<button data-act="open" title="Open">${ICON.open}</button>`;
-  return `
-    <div class="cat-icon">${ICON[t.category] || ICON.Other}</div>
-    <div class="item-main">
-      <div class="item-name"></div>
-      <div class="item-meta"></div>
-      <div class="bar"><i></i></div>
-    </div>
-    <div class="item-rate"><div class="speed"></div><div class="eta"></div></div>
-    <div class="item-actions">${primary}<button data-act="folder" title="Show in folder">${ICON.folder}</button><button data-act="remove" title="Remove">${ICON.trash}</button></div>`;
-}
-
-function updateRow(el, t) {
-  const sig = `${t.status}|${t.category}`;
-  if (el.dataset.sig !== sig) {
-    const finishedNow = el.dataset.sig?.startsWith("downloading") && t.status === "completed";
-    el.innerHTML = rowHTML(t); el.dataset.sig = sig;
-    if (finishedNow) { el.classList.add("just-done"); setTimeout(() => el.classList.remove("just-done"), 1500); }
-  }
-  $(".item-name", el).textContent = t.name;
-  const sizeTxt = t.status === "completed" ? bytes(t.total) : `${bytes(t.downloaded)} of ${t.total != null ? bytes(t.total) : "unknown"}`;
-  const badges = [];
-  if (t.status === "failed") badges.push(`<span class="badge warn">${esc(statusText(t))}</span>`);
-  else if (t.checksum_verified) badges.push(`<span class="badge solid">SHA-256 ✓</span>`);
-  if (t.media && t.status !== "failed") badges.push(`<span class="badge">Video</span>`);
-  if (t.resumable === false && t.status !== "completed") badges.push(`<span class="badge" title="The server does not allow resuming">No resume</span>`);
-  $(".item-meta", el).innerHTML = `${badges.join("")}<span>${esc(t.host)}</span><span class="sep">·</span><span>${esc(sizeTxt)}</span>${t.status !== "failed" ? `<span class="sep">·</span><span>${esc(statusText(t))}</span>` : ""}`;
-  const bar = $(".bar", el);
-  bar.classList.toggle("paused", t.status !== "downloading");
-  bar.classList.toggle("indeterminate", t.status === "downloading" && t.total == null);
-  bar.classList.toggle("hidden", t.status === "completed");
-  $(".bar i", el).style.width = `${pct(t)}%`;
-  const sp = $(".speed", el), eta = $(".eta", el);
-  if (t.status === "downloading") { sp.textContent = t.phase === "downloading" ? speed(t.speed) : "…"; eta.textContent = t.eta_secs != null ? `${duration(t.eta_secs)} left` : `${Math.floor(pct(t))}%`; }
-  else if (t.status === "completed") { sp.textContent = ""; eta.textContent = when(t.completed_at); }
-  else { sp.textContent = t.total ? `${Math.floor(pct(t))}%` : ""; eta.textContent = ""; }
-  el.classList.toggle("selected", state.selected === t.id);
-}
-
-function render() {
-  const list = $("#list");
-  const visible = [...state.tasks.values()].filter(matches).sort((a, b) => b.id - a.id);
-  const keep = new Set(visible.map((t) => String(t.id)));
-  $$(".item", list).forEach((el) => { if (!keep.has(el.dataset.id)) el.remove(); });
-  let prev = null;
-  for (const t of visible) {
-    let el = list.querySelector(`.item[data-id="${t.id}"]`);
-    if (!el) { el = document.createElement("div"); el.className = "item"; el.dataset.id = t.id; }
-    updateRow(el, t);
-    const want = prev ? prev.nextSibling : list.firstChild;
-    if (want !== el) list.insertBefore(el, want);
-    prev = el;
-  }
-  $("#empty").classList.toggle("hidden", visible.length > 0);
-  renderCounts();
-  const titles = { all: "All downloads", active: "Downloading", waiting: "Paused & queued", completed: "Completed", failed: "Needs attention" };
-  $("#list-title").textContent = state.category ? state.category : titles[state.filter];
-  const total = visible.reduce((s, t) => s + (t.total || 0), 0);
-  $("#list-sub").textContent = `${visible.length} item${visible.length === 1 ? "" : "s"}${total ? " · " + bytes(total) : ""}`;
-}
-
-function renderCounts() {
-  const all = [...state.tasks.values()];
-  const c = {
-    all: all.length,
-    active: all.filter((t) => t.status === "downloading").length,
-    waiting: all.filter((t) => t.status === "paused" || t.status === "queued").length,
-    completed: all.filter((t) => t.status === "completed").length,
-    failed: all.filter((t) => t.status === "failed").length,
-  };
-  for (const [k, v] of Object.entries(c)) { const el = $(`[data-count="${k}"]`); if (el) el.textContent = v || ""; }
-  const cats = $("#categories");
-  if (!cats.childElementCount) {
-    cats.innerHTML = CATEGORIES.map((n) => `<a class="nav" data-category="${n}">${ICON[n]}${n}<span class="count" data-cat-count="${n}"></span></a>`).join("");
-  }
-  for (const n of CATEGORIES) $(`[data-cat-count="${n}"]`).textContent = all.filter((t) => t.category === n).length || "";
-  const active = all.filter((t) => t.status === "downloading");
-  document.body.classList.toggle("busy", active.length > 0); // the title-bar logo's arrow keeps falling while downloads run
-  const remaining = active.reduce((s, t) => s + (t.total ? t.total - t.downloaded : 0), 0);
-  $("#stat-active").textContent = active.length;
-  $("#stat-remaining").textContent = remaining ? `${bytes(remaining)} · ${state.totalSpeed ? duration(remaining / state.totalSpeed) : "—"}` : "—";
-  $("#foot-speed").textContent = active.length ? speed(state.totalSpeed) : "Idle";
-  $("#foot-sub").textContent = active.length ? `${active.length} downloading` : `${c.completed} completed`;
 }
 
 /* ---------- speed chart ---------- */
+let chartIndex = null;
+function inspectChart(index) {
+  chartIndex = index == null ? null : Math.max(0, Math.min(state.history.length - 1, index));
+  drawChart();
+}
+
+function bindChart() {
+  const cv = $("#chart");
+  cv.onpointermove = e => {
+    const at = Math.round((e.clientX - cv.getBoundingClientRect().left - 4) * (state.history.length - 1) / Math.max(1, cv.clientWidth - 8));
+    if (at !== chartIndex) inspectChart(at);
+  };
+  cv.onpointerleave = cv.onblur = () => inspectChart(null);
+  cv.onkeydown = e => {
+    const end = state.history.length - 1;
+    const i = chartIndex ?? end;
+    const targets = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: end, Escape: null };
+    if (!Object.hasOwn(targets, e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    inspectChart(targets[e.key]);
+  };
+  new ResizeObserver(drawChart).observe(cv);
+}
+
 function drawChart() {
   const cv = $("#chart");
   const dpr = window.devicePixelRatio || 1;
   const w = cv.clientWidth, h = cv.clientHeight;
   if (!w) return;
-  if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
   const ctx = cv.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   const css = getComputedStyle(document.documentElement);
-  const fg = css.getPropertyValue("--text").trim(), line = css.getPropertyValue("--line").trim();
+  const color = css.getPropertyValue("--accent").trim();
   const data = state.history;
-  const max = Math.max(1024 * 64, ...data) * 1.15;
-  ctx.strokeStyle = line; ctx.lineWidth = 1;
-  for (let i = 1; i < 4; i++) { const y = Math.round((h * i) / 4) + 0.5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-  const step = w / (data.length - 1);
+  const peak = Math.max(...data, state.totalSpeed);
+  const max = Math.max(1024, peak) * 1.12;
+  const step = (w - 8) / (data.length - 1);
+  ctx.strokeStyle = css.getPropertyValue("--line-2").trim();
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2, 4]);
+  for (let i = 0; i < 4; i++) {
+    const y = Math.round(4 + ((h - 8) * i) / 3) + .5;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
   ctx.beginPath();
-  data.forEach((v, i) => { const x = i * step, y = h - (v / max) * (h - 6) - 1; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
-  ctx.strokeStyle = fg; ctx.lineWidth = 1.6; ctx.lineJoin = "round"; ctx.stroke();
-  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
-  const g = ctx.createLinearGradient(0, 0, 0, h);
-  g.addColorStop(0, fg + "22"); g.addColorStop(1, fg + "00");
-  ctx.fillStyle = g; ctx.fill();
-  $("#stat-speed").textContent = speed(state.totalSpeed);
-  const peak = Math.max(...data);
+  const y = i => h - 4 - data[i] / max * (h - 7);
+  ctx.moveTo(4, y(0));
+  for (let i = 1; i < data.length; i++) {
+    const mid = 4 + (i - .5) * step;
+    ctx.bezierCurveTo(mid, y(i - 1), mid, y(i), 4 + i * step, y(i));
+  }
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+  ctx.lineTo(w - 4, h);
+  ctx.lineTo(4, h);
+  ctx.closePath();
+  const gradient = ctx.createLinearGradient(0, 0, 0, h);
+  gradient.addColorStop(0, color + "50"); gradient.addColorStop(1, color + "02");
+  ctx.fillStyle = gradient;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(w - 4, y(data.length - 1), 3, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  const tooltip = $("#chart-value");
+  tooltip.classList.toggle("hidden", chartIndex == null);
+  if (chartIndex != null) {
+    const x = 4 + chartIndex * step;
+    ctx.beginPath();
+    ctx.lineWidth = 1;
+    ctx.moveTo(x, 4);
+    ctx.lineTo(x, h - 4);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y(chartIndex), 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    const ago = (data.length - chartIndex - 1) / 2;
+    tooltip.textContent = `${ago ? ago + "s ago" : "Now"} · ${speed(data[chartIndex])}`;
+    tooltip.style.left = `${x}px`;
+  }
+  const [value, unit] = speed(state.totalSpeed).split(" ");
+  $("#stat-speed").innerHTML = `${value} <span>${unit}</span>`;
   $("#stat-peak").textContent = peak ? speed(peak) : "—";
 }
 
@@ -317,10 +302,10 @@ const DIAG = {
 async function openDrawer(id) {
   state.selected = id;
   $("#drawer").classList.remove("hidden");
-  render();
+  renderSelection();
   await refreshDrawer(true);
 }
-function closeDrawer() { state.selected = null; $("#drawer").classList.add("hidden"); render(); }
+function closeDrawer() { state.selected = null; $("#drawer").classList.add("hidden"); renderSelection(); }
 
 function kv(el, rows) {
   el.innerHTML = rows.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
@@ -332,6 +317,8 @@ async function refreshDrawer(full = false) {
   try { d = await invoke("task_detail", { id: state.selected }); } catch { return; }
   if (!d) return closeDrawer();
   const t = d.task;
+  if (state.selected !== t.id) return;
+  $("#d-icon").dataset.category = t.category;
   $("#d-icon").innerHTML = ICON[t.category] || ICON.Other;
   $("#d-name").textContent = t.name;
   $("#d-status").textContent = `${statusText(t)}${t.status === "downloading" && t.phase === "downloading" ? " · " + speed(t.speed) : ""}`;
@@ -345,8 +332,14 @@ async function refreshDrawer(full = false) {
   if (t.status === "failed") acts.push(["resume", ICON.retry, "Retry"]);
   if (t.status === "completed") acts.push(["open", ICON.open, "Open"]);
   acts.push(["folder", ICON.folder, "Folder"], ["copy", ICON.copy, "Copy link"], ["remove", ICON.trash, "Remove"]);
-  $("#d-actions").innerHTML = acts.map(([a, i, l]) => `<button class="ghost small" data-act="${a}" data-id="${t.id}">${i}${l}</button>`).join("");
+  if (full || $("#d-actions").dataset.status !== t.status) {
+    $("#d-actions").dataset.status = t.status;
+    $("#d-actions").innerHTML = acts.map(([a, i, l]) => `<button class="ghost small" data-act="${a}" data-id="${t.id}">${i}${l}</button>`).join("");
 
+  }
+  $("#d-segment-section").classList.toggle("hidden", !d.segments.length);
+  $("#d-server-section").classList.toggle("hidden", !d.probe?.headers?.length);
+  $("#d-limit-section").classList.toggle("hidden", t.status === "completed" || t.media);
   drawSegments(d.segments, t.total);
   const active = d.segments.filter((s) => s.active).length;
   $("#d-seg-caption").textContent = d.segments.length ? `${d.segments.length} segment${d.segments.length === 1 ? "" : "s"}${active ? ` · ${active} active` : ""}` : t.status === "completed" ? "Assembled and verified on disk" : "Starts when the download begins";
@@ -354,6 +347,7 @@ async function refreshDrawer(full = false) {
   const p = d.probe || {};
   kv($("#d-kv"), [
     ["Status", statusText(t)],
+    ["Group", t.group?.name],
     ["Speed", t.status === "downloading" ? speed(t.speed) : null],
     ["Time left", t.status === "downloading" ? duration(t.eta_secs) : null],
     ["Size", t.total != null ? `${bytes(t.total)} (${t.total.toLocaleString()} bytes)` : "Unknown"],
@@ -406,16 +400,25 @@ function drawSegments(segs, total) {
 }
 
 /* ---------- actions ---------- */
+async function copyLinks(ids) {
+  const links = ids.map(id => state.tasks.get(id)?.url).filter(Boolean);
+  if (!links.length) return;
+  try {
+    const text = links.join("\n");
+    if (links.length === 1) await invoke("clip_suppress", { url: text }).catch(() => {});
+    await navigator.clipboard.writeText(text);
+    toast(links.length === 1 ? "Link copied" : `${links.length} links copied`);
+  } catch { toast("Couldn't access the clipboard. Copy the address from Details."); }
+}
+
 async function act(action, id) {
   const t = state.tasks.get(id);
+  if (!t) return;
   switch (action) {
     case "pause": return call("pause_task", { id });
     case "resume": return call("resume_task", { id });
     case "folder": return call("show_in_folder", { id });
-    case "copy":
-      if (t?.url) await invoke("clip_suppress", { url: t.url }).catch(() => {}); // don't offer our own link back
-      await navigator.clipboard.writeText(t?.url || "");
-      return toast("Link copied");
+    case "copy": return copyLinks([id]);
     case "open": {
       let confirmed = false;
       if (t?.executable) {
@@ -425,53 +428,49 @@ async function act(action, id) {
       return call("open_file", { id, confirmed });
     }
     case "remove": {
-      let deleteFile = false;
-      if (t?.status === "completed") {
-        deleteFile = await T.dialog.ask(`Also delete “${t.name}” from disk?\n\nChoose “Keep file” to only remove it from the list.`, { title: "Remove download", kind: "warning", okLabel: "Delete file", cancelLabel: "Keep file" });
-      }
+      const answer = await ask({
+        title: "Remove download?",
+        message: t.status === "completed" ? `Remove “${t.name}” from the list? The file will stay on disk unless you choose to delete it.` : `Removing “${t.name}” will discard its unfinished data.`,
+        ok: "Remove", danger: true, file: t.status === "completed",
+      });
+      if (!answer) return;
       if (state.selected === id) closeDrawer();
-      return call("remove_task", { id, deleteFile });
+      return call("remove_task", { id, deleteFile: answer.deleteFile });
     }
   }
 }
 
-/* ---------- add dialog ---------- */
-let pendingHeaders = [], pendingSource = "manual";
-function openAdd(prefill = {}) {
-  $("#m-url").value = prefill.url || "";
-  $("#m-name").value = prefill.file_name || "";
-  $("#m-dir").value = ""; $("#m-sha").value = ""; $("#m-conns").value = "";
-  $("#m-paused").checked = false;
-  $("#m-error").classList.add("hidden");
-  pendingHeaders = prefill.headers || [];
-  pendingSource = prefill.source || "manual";
-  resetMedia();
-  $("#modal").classList.remove("hidden");
-  setTimeout(() => (prefill.url ? $("#m-ok") : $("#m-url")).focus(), 30);
-  if (prefill.media_hint) fetchMedia(); // a video link from the clipboard prompt: go straight to quality choices
-}
-function closeAdd() { $("#modal").classList.add("hidden"); }
-
 /* ---------- video & audio options ---------- */
 let media = null; // { info, url } once a link has been inspected
-const mErr = (msg) => { const e = $("#m-error"); e.textContent = msg; e.classList.remove("hidden"); };
+const mErr = (msg) => {
+  const e = $("#m-error");
+  e.textContent = msg;
+  e.classList.remove("hidden");
+  e.scrollIntoView({ block: "nearest" });
+};
 
 function resetMedia() {
   media = null; hf = null;
+  $("#mh-list").disabled = false;
+  $("#mh-list").textContent = "List files";
   for (const id of ["#m-media", "#m-tools", "#m-hf", "#mh-choose"]) $(id).classList.add("hidden");
   $("#m-file-opts").classList.remove("hidden");
   $("#m-sha-field").classList.remove("hidden");
   $("#m-ok").textContent = "Download";
   $("#m-media-fetch").disabled = false;
-  $("#m-media-fetch").textContent = "Video & audio options";
+  $("#m-media-fetch").innerHTML = ICON.Video + "Video &amp; audio options";
 }
 
 async function fetchMedia() {
-  const urls = $("#m-url").value.split(/\s+/).filter(Boolean);
+  const urls = reviewed.map(row => row.url);
+  const session = ++addSession;
   $("#m-error").classList.add("hidden");
   if (urls.length !== 1 || !/^https?:\/\//i.test(urls[0])) return mErr("Paste one video address first.");
+  $("#m-ok").disabled = true;
   const st = await invoke("media_tools_status").catch(() => null);
+  if (session !== addSession) return;
   if (!st?.yt_dlp) {
+    $("#m-ok").disabled = !chosenLinks().length;
     $("#m-tools").classList.remove("hidden");
     $("#mt-install").classList.toggle("hidden", !st?.can_install);
     if (st && !st.can_install) $("#mt-text").textContent = "Install yt-dlp and FFmpeg and make sure they are on your PATH.";
@@ -481,11 +480,15 @@ async function fetchMedia() {
   btn.disabled = true; busy(btn, "Looking…");
   try {
     const info = await invoke("media_inspect", { url: urls[0], playlist: false });
+    if (session !== addSession) return;
     if (!info.presets.length) throw new Error("No downloadable video or audio was found at this address.");
     media = { info, url: urls[0] };
     showMedia(info, st);
-  } catch (e) { mErr(String(e)); }
-  btn.disabled = false; btn.textContent = "Video & audio options";
+  } catch (e) { if (session === addSession) mErr(String(e)); }
+  if (session !== addSession) return;
+  btn.disabled = false;
+  btn.innerHTML = ICON.Video + "Video &amp; audio options";
+  $("#m-ok").disabled = !!media?.info.drm || !chosenLinks().length;
 }
 
 function showMedia(info, st) {
@@ -513,6 +516,7 @@ function showMedia(info, st) {
   $("#mm-list-row").classList.toggle("hidden", !info.is_playlist);
   $("#mm-list-n").textContent = info.playlist_count ?? "?";
   $("#m-ok").textContent = info.drm ? "Can't download (DRM)" : "Download";
+  updateAddLabel();
   if (info.drm) mErr("This video is DRM-protected. Devidm does not bypass DRM.");
 }
 
@@ -535,15 +539,18 @@ function mediaSpec() {
 }
 
 async function installMediaTools() {
+  const session = addSession;
   const btn = $("#mt-install");
   btn.disabled = true; busy(btn, "Installing…");
   $("#mt-bar").classList.remove("hidden");
   try {
     await invoke("media_install_tools");
     toast("Video tools installed");
-    $("#m-tools").classList.add("hidden");
-    await fetchMedia();
-  } catch (e) { mErr(String(e)); }
+    if (session === addSession) {
+      $("#m-tools").classList.add("hidden");
+      await fetchMedia();
+    }
+  } catch (e) { if (session === addSession) mErr(String(e)); }
   btn.disabled = false; btn.textContent = "Install video tools";
   $("#mt-bar").classList.add("hidden");
   $("#mt-step").textContent = "";
@@ -555,9 +562,14 @@ const HF_PAGE = /^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\/(datasets\/)?[\w.
 const HF_BARE = /^[\w.-]+\/[\w.-]+$/;
 
 function openHf() {
+  addSession++;
   media = null;
+  $("#m-media-fetch").disabled = false;
+  $("#m-media-fetch").innerHTML = ICON.Video + "Video &amp; audio options";
+  $("#m-ok").disabled = false;
   for (const id of ["#m-media", "#m-tools"]) $(id).classList.add("hidden");
   $("#m-hf").classList.remove("hidden");
+  $("#m-group-options").classList.add("hidden");
   $("#m-file-opts").classList.add("hidden");
   $("#m-sha-field").classList.add("hidden");
   const v = $("#m-url").value.trim();
@@ -568,15 +580,23 @@ async function fetchHf() {
   const v = $("#m-url").value.trim();
   $("#m-error").classList.add("hidden");
   if (!(HF_PAGE.test(v) || HF_BARE.test(v))) return mErr("Paste a Hugging Face model address first (huggingface.co/owner/name).");
+  const session = ++addSession;
   const btn = $("#mh-list");
+  $("#m-ok").disabled = true;
+  $("#m-ok").textContent = "Listing…";
   btn.disabled = true; busy(btn, "Listing…");
   try {
     const token = $("#mh-token").value.trim() || null;
     const ins = await invoke("hf_inspect", { repo: v, token });
+    if (session !== addSession) return;
     hf = { ins, repo: v };
     showHf(ins);
-  } catch (e) { hf = null; $("#mh-choose").classList.add("hidden"); mErr(String(e)); }
+  } catch (e) { if (session !== addSession) return; hf = null; $("#mh-choose").classList.add("hidden"); mErr(String(e)); }
   btn.disabled = false; btn.textContent = "List files";
+  if (!hf) {
+    $("#m-ok").disabled = false;
+    $("#m-ok").textContent = "List files";
+  }
 }
 
 function hfSelectedPaths() { return [...document.querySelectorAll("#mh-files input:checked")].map((i) => i.dataset.path); }
@@ -584,7 +604,9 @@ function hfUpdateTotal() {
   const sel = new Set(hfSelectedPaths());
   const total = hf.ins.files.filter((f) => sel.has(f.path)).reduce((n, f) => n + f.size, 0);
   $("#mh-total").textContent = `${sel.size} of ${hf.ins.files.length} files selected · ${bytes(total)}`;
-  $("#m-ok").textContent = sel.size ? `Download ${sel.size} file${sel.size > 1 ? "s" : ""}` : "Choose files";
+  $("#m-ok").disabled = submitting || !sel.size;
+  const verb = $("#m-paused").checked ? "Add paused" : "Download";
+  $("#m-ok").textContent = sel.size ? `${verb} (${sel.size})` : "Choose files";
 }
 
 function showHf(ins) {
@@ -623,63 +645,6 @@ function showHf(ins) {
   $("#mh-choose").classList.remove("hidden");
 }
 
-async function submitHf() {
-  const paths = hfSelectedPaths();
-  if (!paths.length) return mErr("Choose at least one file.");
-  try {
-    const r = await invoke("hf_add", { repo: hf.repo, paths, token: $("#mh-token").value.trim() || null, dir: $("#m-dir").value.trim() || null });
-    closeAdd();
-    toast(r.ids.length ? `${r.ids.length} model file${r.ids.length > 1 ? "s" : ""} added` + (r.skipped.length ? `, ${r.skipped.length} skipped` : "") : `Nothing to download: ${r.skipped[0] || "no files"}`);
-  } catch (e) { mErr(String(e)); }
-}
-
-async function submitAdd() {
-  if (hf) return submitHf();
-  if (!media && HF_PAGE.test($("#m-url").value.trim()) && $("#m-hf").classList.contains("hidden")) {
-    // A model page is not a file: offer its files instead of saving a web page.
-    openHf();
-    return;
-  }
-  if (media) {
-    if (media.info.drm) return;
-    try {
-      await invoke("add_download", { req: {
-        url: media.url,
-        dir: $("#m-dir").value.trim() || null,
-        start_paused: $("#m-paused").checked,
-        media: mediaSpec(),
-        headers: pendingHeaders,
-        source: pendingSource,
-      } });
-      closeAdd();
-      toast("Video added");
-    } catch (e) { mErr(String(e)); }
-    return;
-  }
-  const urls = $("#m-url").value.split(/\s+/).map((s) => s.trim()).filter(Boolean);
-  const err = $("#m-error");
-  if (!urls.length) { err.textContent = "Enter an address."; err.classList.remove("hidden"); return; }
-  const bad = urls.find((u) => !/^https?:\/\//i.test(u));
-  if (bad) { err.textContent = `Only http:// and https:// addresses are supported: ${bad}`; err.classList.remove("hidden"); return; }
-  const conns = parseInt($("#m-conns").value, 10);
-  try {
-    for (const url of urls) {
-      await invoke("add_download", { req: {
-        url,
-        dir: $("#m-dir").value.trim() || null,
-        file_name: urls.length === 1 ? $("#m-name").value.trim() || null : null,
-        expected_sha256: urls.length === 1 ? $("#m-sha").value.trim() || null : null,
-        connections: conns > 0 ? conns : null,
-        start_paused: $("#m-paused").checked,
-        headers: pendingHeaders,
-        source: pendingSource,
-      } });
-    }
-    closeAdd();
-    toast(urls.length > 1 ? `${urls.length} downloads added` : "Download added");
-  } catch (e) { err.textContent = String(e); err.classList.remove("hidden"); }
-}
-
 /* ---------- settings ---------- */
 function applyTheme(theme) {
   const t = theme === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : theme;
@@ -695,6 +660,8 @@ async function loadSettings() {
   $("#s-concurrent").value = e.max_concurrent;
   $("#s-conns").value = e.connections_per_download;
   $("#s-limit").value = e.speed_limit_kbps;
+  $("#foot-speed").textContent = e.speed_limit_kbps ? speed(e.speed_limit_kbps * 1024) + " limit" : "Unlimited";
+  $("#speed-settings").classList.toggle("limited", !!e.speed_limit_kbps);
   $("#s-retries").value = e.max_retries;
   $("#s-sha").checked = e.compute_sha256;
   $("#s-autoresume").checked = e.auto_resume;
@@ -714,7 +681,10 @@ async function loadSettings() {
   applyTheme(a.theme);
 }
 async function saveSettings() {
+  const invalid = $("#view-settings input:invalid");
+  if (invalid) return invalid.reportValidity();
   const s = state.settings;
+  if (!s) return toast("Could not load preferences. Reopen Settings and try again.");
   const num = (sel, d) => { const v = parseInt($(sel).value, 10); return isNaN(v) ? d : v; };
   const engine = { ...s.engine,
     download_dir: $("#s-dir").value.trim() || s.engine.download_dir,
@@ -739,7 +709,7 @@ async function saveSettings() {
     after_completion: $("#after-completion").value,
     schedule: { enabled: $("#s-sched").checked, start: $("#s-sched-start").value || "02:00", stop: $("#s-sched-stop").value || "" },
   };
-  await call("save_settings", { engine, app });
+  if (!await call("save_settings", { engine, app })) return;
   await loadSettings();
   toast("Settings saved");
 }
@@ -759,24 +729,51 @@ async function loadBrowser() {
 }
 
 /* ---------- navigation ---------- */
-function showView(name) {
-  $$(".view").forEach((v) => v.classList.add("hidden"));
-  $(`#view-${name}`).classList.remove("hidden");
-  $$(".nav").forEach((n) => n.classList.remove("active"));
-  if (name === "downloads") {
-    const sel = state.category ? `[data-category="${state.category}"]` : `[data-filter="${state.filter}"]`;
-    $(sel)?.classList.add("active");
-  } else {
-    $(`[data-view="${name}"]`).classList.add("active");
-    closeDrawer();
+function toggleNavigation(open) {
+  document.body.classList.toggle("nav-open", open);
+  $("#nav-toggle").setAttribute("aria-expanded", open);
+}
+
+function navigateDownloads(filter = "all", category = null) {
+  state.filter = filter;
+  state.category = category;
+  $("#search").value = "";
+  state.query = "";
+  showView("downloads");
+  render();
+}
+
+async function showView(name) {
+  toggleNavigation(false);
+  closeMenu();
+  clearSelection();
+  if (state.selected != null) closeDrawer();
+  state.view = name;
+  $$(".view").forEach(v => v.classList.toggle("hidden", v.id !== `view-${name}`));
+  $(".main").scrollTop = 0;
+  for (const n of $$(".nav")) {
+    const active = name === "downloads"
+      ? state.category ? n.dataset.category === state.category : n.dataset.filter === state.filter
+      : n.dataset.view === name;
+    n.classList.toggle("active", active);
+    if (active) n.setAttribute("aria-current", "page");
+    else n.removeAttribute("aria-current");
   }
   if (name === "browser") loadBrowser();
-  if (name === "settings") loadSettings();
+  if (name === "settings") await loadSettings().catch(e => toast(String(e)));
   if (name === "downloads") requestAnimationFrame(drawChart);
 }
 
 /* ---------- events ---------- */
 function bind() {
+  $("#nav-toggle").onclick = () => toggleNavigation(!document.body.classList.contains("nav-open"));
+  $("#nav-scrim").onclick = () => toggleNavigation(false);
+  $("#open-dir").onclick = () => call("open_download_folder");
+  $("#speed-settings").onclick = async () => {
+    if (state.view !== "settings") await showView("settings");
+    $("#s-limit").focus();
+    $("#s-limit").select();
+  };
   $("#win-min").onclick = () => appWindow?.minimize();
   $("#win-max").onclick = () => appWindow?.toggleMaximize();
   $("#win-close").onclick = () => appWindow?.close();
@@ -785,26 +782,11 @@ function bind() {
     const n = e.target.closest(".nav");
     if (!n) return;
     if (n.dataset.view) return showView(n.dataset.view);
-    state.filter = n.dataset.filter || "all";
-    state.category = n.dataset.category || null;
-    showView("downloads");
-    render();
+    navigateDownloads(n.dataset.filter || "all", n.dataset.category || null);
   });
 
-  $("#list").addEventListener("click", (e) => {
-    const item = e.target.closest(".item");
-    if (!item) return;
-    const id = Number(item.dataset.id);
-    const btn = e.target.closest("button[data-act]");
-    if (btn) { e.stopPropagation(); return act(btn.dataset.act, id); }
-    state.selected === id ? closeDrawer() : openDrawer(id);
-  });
-  $("#list").addEventListener("dblclick", (e) => {
-    const item = e.target.closest(".item");
-    if (!item || e.target.closest("button")) return;
-    const t = state.tasks.get(Number(item.dataset.id));
-    if (t?.status === "completed") act("open", t.id);
-  });
+  bindQueue();
+  bindLinks();
   $("#d-actions").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-act]");
     if (b) act(b.dataset.act, Number(b.dataset.id)).then(() => refreshDrawer());
@@ -812,12 +794,14 @@ function bind() {
   $("#d-close").onclick = closeDrawer;
   $("#d-refresh-go").onclick = async () => {
     const url = $("#d-refresh-url").value.trim();
-    if (url) { await call("refresh_url", { id: state.selected, url }); toast("Address updated — resuming"); }
+    if (!linkKey(url)) return toast("Enter a new HTTP or HTTPS address.");
+    if (await call("refresh_url", { id: state.selected, url })) toast("Address updated. Resuming download.");
   };
   $("#d-limits-save").onclick = async () => {
-    const lim = parseInt($("#d-limit").value, 10) || 0, conns = parseInt($("#d-conns").value, 10) || null;
-    await call("set_task_limits", { id: state.selected, speedLimitKbps: lim, connections: conns });
-    toast("Limits applied");
+    const invalid = $("#d-limit-section input:invalid");
+    if (invalid) return invalid.reportValidity();
+    const speedLimitKbps = Number($("#d-limit").value), connections = Number($("#d-conns").value) || null;
+    if (await call("set_task_limits", { id: state.selected, speedLimitKbps, connections })) toast("Limits applied");
   };
 
   $("#m-media-fetch").onclick = fetchMedia;
@@ -836,11 +820,6 @@ function bind() {
   initUpdates();
   $("#s-intro").checked = introEnabled();
   $("#s-intro").onchange = (e) => localStorage.setItem("devidm.intro", e.target.checked ? "on" : "off");
-  $("#m-url").addEventListener("input", () => { if (media) resetMedia(); }); // a different link needs fresh options
-  $("#btn-add").onclick = () => openAdd();
-  $("#m-cancel").onclick = closeAdd;
-  $("#m-ok").onclick = submitAdd;
-  $("#modal").addEventListener("mousedown", (e) => { if (e.target.id === "modal") closeAdd(); });
   $("#m-dir-pick").onclick = async () => { const d = await T.dialog.open({ directory: true }); if (d) $("#m-dir").value = d; };
   $("#s-dir-pick").onclick = async () => { const d = await T.dialog.open({ directory: true }); if (d) $("#s-dir").value = d; };
   $("#btn-save-settings").onclick = saveSettings;
@@ -851,75 +830,123 @@ function bind() {
   });
   $("#btn-pause-all").onclick = () => call("pause_all");
   $("#btn-resume-all").onclick = () => call("resume_all");
-  $("#btn-clear").onclick = () => call("clear_completed");
-  $("#after-completion").onchange = (e) => call("set_after_completion", { action: e.target.value }).then(() => toast(e.target.value === "none" ? "No action after downloads" : `Will ${e.target.selectedOptions[0].text.toLowerCase()} when all downloads finish`));
-  $("#btn-register").onclick = async () => { await call("register_browser"); await loadBrowser(); toast("Browsers connected"); };
+  $("#after-completion").onchange = async ({ target }) => {
+    const action = target.value;
+    if (await call("set_after_completion", { action })) {
+      state.settings.app.after_completion = action;
+      toast(action === "none" ? "No action after downloads" : `Will ${target.selectedOptions[0].text.toLowerCase()} when all downloads finish`);
+    } else target.value = state.settings.app.after_completion;
+  };
+  $("#btn-register").onclick = async () => {
+    if (!await call("register_browser")) return;
+    await loadBrowser();
+    toast("Browsers connected");
+  };
   $("#btn-ext-folder").onclick = () => call("open_extension_folder");
-  $("#search").addEventListener("input", (e) => { state.query = e.target.value.trim(); render(); });
-
-  document.addEventListener("keydown", (e) => {
-    const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
-    if (e.key === "Escape") { if (!$("#modal").classList.contains("hidden")) closeAdd(); else closeDrawer(); }
-    if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); openAdd(); }
-    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); $("#search").focus(); }
-    if (e.key === "Enter" && e.ctrlKey && !$("#modal").classList.contains("hidden")) submitAdd();
-    if (!typing && e.key === "Delete" && state.selected != null) act("remove", state.selected);
-    if (!typing && e.key === " " && state.selected != null) {
+  $("#search").addEventListener("input", e => {
+    if (state.view !== "downloads") showView("downloads");
+    state.query = e.target.value.trim();
+    render();
+  });
+  document.addEventListener("keydown", e => {
+    if ($("#confirm").open) return;
+    if ($("#modal").open) {
+      if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); submitAdd(); }
+      return;
+    }
+    const typing = e.target.closest("input:not([type=checkbox]), textarea, select, [contenteditable]");
+    if (e.key === "Escape") {
+      if (menuAnchor) closeMenu(true);
+      else if (document.body.classList.contains("nav-open")) toggleNavigation(false);
+      else if (state.checked.size) clearSelection();
+      else if (state.selected != null) closeDrawer();
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); $("#btn-add").click(); }
+    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); $("#search").focus(); $("#search").select(); }
+    if (typing || state.view !== "downloads") return;
+    if (e.ctrlKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      setChecked(visibleTasks.map(t => t.id), true);
+    }
+    if (e.key === "Delete") {
+      if (state.checked.size) manage("remove", [...state.checked]);
+      else if (state.selected != null) act("remove", state.selected);
+    }
+    if (e.key === " " && state.selected != null && !e.target.closest("button,summary")) {
       e.preventDefault();
       const t = state.tasks.get(state.selected);
-      act(t?.status === "downloading" || t?.status === "queued" ? "pause" : "resume", state.selected);
+      if (t && t.status !== "completed") act(running(t) ? "pause" : "resume", state.selected);
     }
   });
-  // Paste a link anywhere → add dialog
-  document.addEventListener("paste", (e) => {
-    if (/INPUT|TEXTAREA/.test(document.activeElement?.tagName)) return;
-    const text = e.clipboardData.getData("text").trim();
-    if (/^https?:\/\//i.test(text)) openAdd({ url: text });
-  });
-  // Drag a link from the browser onto the window
-  document.addEventListener("dragover", (e) => { e.preventDefault(); document.body.classList.add("dragging"); });
-  document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dragging"); });
-  document.addEventListener("drop", (e) => {
-    e.preventDefault(); document.body.classList.remove("dragging");
-    const text = (e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain") || "").split("\n").filter((l) => /^https?:\/\//i.test(l.trim())).join("\n");
-    if (text) openAdd({ url: text });
-  });
+  bindChart();
   addEventListener("resize", () => drawChart());
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (state.settings?.app.theme === "system") applyTheme("system"); });
 }
 
-async function init() {
-  bind();
-  try {
-    $("#about").textContent = `Devidm ${await invoke("app_version")} · Rust engine · Tauri`;
-    await loadSettings();
-    for (const t of await invoke("list_tasks")) state.tasks.set(t.id, t);
-  } catch (e) { toast(String(e)); }
+function handleEvent(ev) {
+  switch (ev.type) {
+    case "tick":
+      for (const t of ev.tasks) state.tasks.set(t.id, t);
+      state.totalSpeed = ev.total_speed;
+      updateProgressRows(ev.tasks);
+      return;
+    case "batch":
+      for (const t of ev.tasks) state.tasks.set(t.id, t);
+      for (const id of ev.removed) state.tasks.delete(id);
+      break;
+    case "snapshot":
+      state.tasks = new Map(ev.tasks.map(t => [t.id, t]));
+      break;
+    case "changed": case "completed": case "failed":
+      state.tasks.set(ev.task.id, ev.task);
+      if (ev.type === "failed") toast(`${ev.task.name} — ${ev.task.error}`);
+      break;
+    case "removed": state.tasks.delete(ev.id); break;
+    case "queue_idle":
+      state.totalSpeed = 0;
+      $("#after-completion").value = "none";
+      if (state.settings) state.settings.app.after_completion = "none";
+      break;
+    default: return;
+  }
+  state.totalSpeed = [...state.tasks.values()].reduce((sum, t) => sum + (t.status === "downloading" ? t.speed : 0), 0);
   render();
   drawChart();
-  loadBrowser();
-  dismissSplash(); // the interface is ready; let the logo finish its moment, then reveal it
+  if (state.selected != null) state.tasks.has(state.selected) ? refreshDrawer() : closeDrawer();
+}
 
-  await listen("devidm://event", ({ payload: ev }) => {
-    switch (ev.type) {
-      case "tick":
-        for (const t of ev.tasks) state.tasks.set(t.id, t);
-        state.totalSpeed = ev.total_speed;
-        break;
-      case "changed": case "completed": case "failed":
-        state.tasks.set(ev.task.id, ev.task);
-        if (ev.type === "failed") toast(`${ev.task.name}: ${ev.task.error}`);
-        break;
-      case "removed": state.tasks.delete(ev.id); break;
-      case "queue_idle":
-        state.totalSpeed = 0;
-        $("#after-completion").value = "none";
-        break;
-    }
+async function init() {
+  bind();
+  // Listen before requesting the snapshot. A fast transfer can finish while it is in flight.
+  const backlog = [];
+  let ready = false;
+  try {
+    await listen("devidm://event", ({ payload }) => ready ? handleEvent(payload) : backlog.push(payload));
+    const readPrompts = async () => {
+      try {
+        for (const payload of await invoke("take_add_prompts")) {
+          if (ready) openAdd(payload);
+          else pendingPrompts.push(payload);
+        }
+      } catch (e) { toast(String(e)); }
+    };
+    await listen("devidm://prompt-add", readPrompts);
+    await readPrompts();
+    const [version, , tasks] = await Promise.all([invoke("app_version"), loadSettings(), invoke("list_tasks")]);
+    $("#about").textContent = `Devidm ${version} · Rust engine · Tauri`;
+    $("#upd-state").textContent = "Version " + version;
+    handleEvent({ type: "snapshot", tasks });
+  } catch (e) {
+    toast(String(e));
     render();
-    if (state.selected != null && ev.type !== "tick") refreshDrawer();
-  });
-  await listen("devidm://prompt-add", ({ payload }) => openAdd(payload));
+  }
+  ready = true;
+  for (const ev of backlog) handleEvent(ev);
+  backlog.length = 0;
+  nextPrompt();
+  loadBrowser();
+  dismissSplash();
   await listen("devidm://media-tools", ({ payload: p }) => {
     $("#mt-step").textContent = p.total ? `${p.step} · ${bytes(p.done)} of ${bytes(p.total)}` : p.step;
     if (p.total) $("#mt-bar i").style.width = `${Math.min(100, (p.done / p.total) * 100)}%`;

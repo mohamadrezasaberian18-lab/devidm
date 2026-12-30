@@ -8,8 +8,8 @@ pub const PART_EXT: &str = "devidm-part";
 pub const META_EXT: &str = "devidm-meta";
 
 const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Turn untrusted server/browser supplied names into a single safe path component.
@@ -67,11 +67,63 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
             }
         };
         let p = dir.join(&candidate);
-        if !p.exists() && !part_path_for(&p).exists() {
+        // A dangling symlink also owns its name. Following it here would loop on
+        // create_new(AlreadyExists), or inadvertently reuse somebody else's path.
+        if p.symlink_metadata().is_err()
+            && part_path_for(&p).symlink_metadata().is_err()
+            && meta_path_for(&p).symlink_metadata().is_err()
+        {
             return p;
         }
     }
     unreachable!()
+}
+
+/// Atomically claim the partial file. Another worker can pick the very same server
+/// filename between a unique_path check and opening it, especially in a batch.
+pub(crate) fn reserve_part(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    loop {
+        let path = unique_path(dir, name);
+        match File::options().create_new(true).read(true).write(true).open(part_path_for(&path)) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Publish without replacing a file that arrived while this job was running.
+pub(crate) fn finish_part(part: &Path, requested: &Path) -> io::Result<PathBuf> {
+    let dir = requested.parent().unwrap_or_else(|| Path::new("."));
+    let name = requested.file_name().unwrap_or_default().to_string_lossy();
+    let mut dest = requested.to_owned();
+    loop {
+        match move_new(part, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => dest = unique_path(dir, &name),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn move_new(part: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (from, to) = (wide(part), wide(dest));
+    // Both UTF-16 paths are NUL-terminated and live for the duration of this call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_new(part: &Path, dest: &Path) -> io::Result<()> {
+    std::fs::hard_link(part, dest)?;
+    let _ = std::fs::remove_file(part);
+    Ok(())
 }
 
 pub fn part_path_for(final_path: &Path) -> PathBuf {
@@ -122,8 +174,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// File extensions that run code when opened. Used to warn before opening, never to auto-run.
 pub fn is_executable_name(name: &str) -> bool {
     const EXEC: &[&str] = &[
-        "exe", "msi", "msix", "bat", "cmd", "com", "scr", "ps1", "vbs", "js", "jse", "wsf", "hta",
-        "lnk", "pif", "reg", "cpl", "jar", "appx", "dll",
+        "exe", "msi", "msix", "bat", "cmd", "com", "scr", "ps1", "vbs", "js", "jse", "wsf", "hta", "lnk", "pif", "reg",
+        "cpl", "jar", "appx", "dll",
     ];
     split_ext(name).1.map(|e| EXEC.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
 }

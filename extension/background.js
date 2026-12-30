@@ -18,25 +18,37 @@ async function settings() {
   return { ...DEFAULTS, ...(await api.storage.local.get(Object.keys(DEFAULTS))) };
 }
 
-function send(msg) {
-  return new Promise((resolve) => {
-    try {
-      api.runtime.sendNativeMessage(HOST, msg, (resp) => {
-        const err = api.runtime.lastError;
-        resolve(err || !resp ? { ok: false, error: err?.message || "no response" } : resp);
-      });
-    } catch (e) {
-      resolve({ ok: false, error: String(e) });
-    }
+function nativeMessage(msg) {
+  if (globalThis.browser) return api.runtime.sendNativeMessage(HOST, msg).catch(() => null);
+  return new Promise(resolve => {
+    api.runtime.sendNativeMessage(HOST, msg, response => resolve(api.runtime.lastError ? null : response));
   });
 }
 
-async function ping() {
-  const r = await send({ cmd: "ping" });
-  await api.storage.local.set({ connected: !!r.ok, lastCheck: Date.now() });
-  await api.action.setBadgeText({ text: r.ok ? "" : "!" });
-  await api.action.setBadgeBackgroundColor?.({ color: "#000000" });
-  return r;
+async function send(msg) {
+  let response;
+  try { response = await nativeMessage(msg); } catch { /* Native messaging is unavailable. */ }
+  const offline = !response || (!response.ok && (msg.cmd === "ping" ||
+    /not running|not been started|could not reach|no response|invalid response|unauthorized/i.test(response.error)));
+  // A stale connection must not keep cancelling downloads. A successful manual
+  // request also restores capture, even if the last startup ping failed.
+  if (offline || response.ok) {
+    try {
+      await api.storage.local.set({ connected: !offline, lastCheck: Date.now() });
+      await api.action.setBadgeText({ text: offline ? "!" : "" });
+      await api.action.setBadgeBackgroundColor?.({ color: "#b64342" });
+      await api.action.setTitle({ title: offline ? "Devidm is disconnected" : "Devidm" });
+    } catch { /* The browser may be closing. Keep the actual handoff result. */ }
+  }
+  if (offline) return {
+    ok: false, disconnected: true,
+    error: "Open Devidm, choose Browser → Connect browsers, then reconnect here.",
+  };
+  return response;
+}
+
+function ping() {
+  return send({ cmd: "ping" });
 }
 
 async function cookieHeader(url) {
@@ -56,30 +68,30 @@ function browserName() {
   return "chrome";
 }
 
-// Browsers sometimes fire several events for one click (redirects, re-created downloads).
-// A link handed over in the last few seconds is not sent again.
+// Coalesce simultaneous browser events. Remember only successful handoffs.
+// A failed request can be retried immediately, even for the same address.
 const recentHandOffs = new Map();
-function seenRecently(url) {
+function handOff({ url, filename, referrer }) {
   const now = Date.now();
-  for (const [u, t] of recentHandOffs) if (now - t > 5000) recentHandOffs.delete(u);
-  if (recentHandOffs.has(url)) return true;
-  recentHandOffs.set(url, now);
-  return false;
-}
-
-async function handOff({ url, filename, referrer }) {
-  if (seenRecently(url)) return { ok: true, duplicate: true };
-  const r = await send({
+  for (const [key, entry] of recentHandOffs) if (entry.expires <= now) recentHandOffs.delete(key);
+  const existing = recentHandOffs.get(url);
+  if (existing) return existing.result;
+  const entry = { expires: Infinity };
+  entry.result = cookieHeader(url).then(cookies => send({
     cmd: "add",
     url,
     filename: filename || null,
     referrer: referrer || null,
-    cookies: await cookieHeader(url),
+    cookies,
     user_agent: navigator.userAgent,
     browser: browserName(),
+  })).then(result => {
+    if (result.ok) entry.expires = Date.now() + 5000;
+    else recentHandOffs.delete(url);
+    return result;
   });
-  await api.storage.local.set({ connected: !!r.ok, lastCheck: Date.now() });
-  return r;
+  recentHandOffs.set(url, entry);
+  return entry.result;
 }
 
 function hostOf(u) {
@@ -100,39 +112,80 @@ function wanted(item, s) {
   return true;
 }
 
-// URLs we gave back to the browser after a failed hand-off; never intercept those again.
-const passThrough = new Set();
-
-api.downloads.onCreated.addListener(async (item) => {
+api.downloads.onCreated.addListener(async item => {
   const url = item.finalUrl || item.url;
-  if (passThrough.delete(url)) return;
   const s = await settings();
-  if (!s.intercept || !s.connected || !wanted(item, s)) return;
-  // Cancel the browser's copy first so the file isn't downloaded twice.
-  try { await api.downloads.cancel(item.id); await api.downloads.erase({ id: item.id }); } catch {}
-  const r = await handOff({ url, filename: item.filename ? item.filename.split(/[\\/]/).pop() : null, referrer: item.referrer });
-  if (!r.ok) {
-    // Devidm unreachable: let the browser download it after all.
-    passThrough.add(url);
-    api.downloads.download({ url });
+  if (!s.intercept || !s.connected || item.paused || item.state !== "in_progress" || !wanted(item, s)) return;
+  // Hold the original transfer until Devidm confirms. Replaying a URL after a
+  // failure would lose the browser's request context and one-use download links.
+  try { await api.downloads.pause(item.id); } catch { return; }
+  let accepted = false;
+  try {
+    const reply = await handOff({
+      url,
+      filename: item.filename ? item.filename.split(/[\\/]/).pop() : null,
+      referrer: item.referrer,
+    });
+    accepted = reply.ok;
+  } finally {
+    if (accepted) {
+      try {
+        await api.downloads.cancel(item.id);
+        await api.downloads.erase({ id: item.id });
+      } catch { /* The user may already have removed this entry. */ }
+    } else {
+      try { await api.downloads.resume(item.id); }
+      catch { notify("Check the original transfer in your browser’s downloads."); }
+    }
   }
 });
 
+// Manual lists are reviewed in the app. Send only the addresses, without cookies
+// or the surrounding text the user selected on a page.
+async function reviewLinks(text) {
+  const urls = [];
+  for (const line of String(text || "").split(/\r?\n/)) {
+    if (line.trim().startsWith("#")) continue;
+    const words = line.replace(/[,;](?=\s*https?:\/\/)/gi, " ");
+    for (const hit of words.matchAll(/(?:^|[\s<("'\[])(https?:\/\/[^\s<>"]+)/gi)) {
+      let url = hit[1];
+      if (hit[0][0] === "(" && url.endsWith(")")) url = url.slice(0, -1);
+      if (hit[0][0] === "'" && url.endsWith("'")) url = url.slice(0, -1);
+      if (hit[0][0] === "[" && url.endsWith("]") && !/^https?:\/\/\[[^\]]+\]$/i.test(url)) url = url.slice(0, -1);
+      if (/^https?:\/\/[^/\s?#\\]/i.test(url) && !/[\u0000-\u0020\\]/.test(url) && hostOf(url)) urls.push(url);
+    }
+  }
+  if (!urls.length) return { ok: false, error: "Select one or more HTTP or HTTPS links." };
+  const msg = { cmd: "review", urls };
+  if (new TextEncoder().encode(JSON.stringify(msg)).length > 250 * 1024) {
+    return { ok: false, error: "This list is too large for the browser helper. Paste it directly into Devidm." };
+  }
+  return send(msg);
+}
+
 function setupMenus() {
-  api.contextMenus.removeAll(() => {
+  function createMenus() {
     api.contextMenus.create({ id: "devidm-link", title: "Download with Devidm", contexts: ["link"] });
     api.contextMenus.create({ id: "devidm-media", title: "Download media with Devidm", contexts: ["video", "audio", "image"] });
-  });
+    api.contextMenus.create({ id: "devidm-selection", title: "Review selected links in Devidm", contexts: ["selection"] });
+  }
+  if (globalThis.browser) api.contextMenus.removeAll().then(createMenus);
+  else api.contextMenus.removeAll(createMenus);
 }
 
 api.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === "devidm-selection") {
+    const result = await reviewLinks(info.selectionText);
+    if (!result.ok) notify(result.error);
+    return;
+  }
   const url = info.menuItemId === "devidm-link" ? info.linkUrl : info.srcUrl;
   if (!url || !/^https?:/i.test(url)) {
     // blob:/MediaSource streams have no downloadable address.
     return notify("This media is streamed and has no direct download address.");
   }
   const r = await handOff({ url, referrer: info.pageUrl || tab?.url });
-  if (!r.ok) notify(`Couldn't reach Devidm: ${r.error}`);
+  if (!r.ok) notify(r.error);
 });
 
 function notify(message) {
@@ -147,5 +200,6 @@ api.runtime.onStartup.addListener(() => { setupMenus(); ping(); });
 api.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg?.type === "ping") { ping().then(reply); return true; }
   if (msg?.type === "show") { send({ cmd: "show" }).then(reply); return true; }
+  if (msg?.type === "review") { reviewLinks(msg.text).then(reply); return true; }
   return false;
 });

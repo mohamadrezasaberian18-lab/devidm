@@ -5,7 +5,7 @@ mod ipc;
 mod updates;
 
 use appsettings::AppSettings;
-use devidm_engine::{AddRequest, Event, Manager, Settings, TaskDetail, TaskStatus, TaskView};
+use devidm_engine::{AddRequest, BatchResult, Event, GroupTarget, Manager, Settings, TaskAction, TaskDetail, TaskStatus, TaskView};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -21,11 +21,25 @@ struct AppState {
     app_settings: Mutex<AppSettings>,
     quitting: std::sync::atomic::AtomicBool,
     clip: clipboard::ClipState,
+    prompts: Mutex<Vec<serde_json::Value>>,
 }
 
 type Res<T> = Result<T, String>;
 
 // ---------------------------------------------------------------- commands
+
+// A browser can launch the app and submit links before the WebView has finished
+// loading. Keep requests until the main window drains them on startup or on a signal.
+fn prompt_add(app: &AppHandle, payload: serde_json::Value) {
+    app.state::<AppState>().prompts.lock().unwrap().push(payload);
+    show_main(app);
+    let _ = app.emit_to("main", "devidm://prompt-add", ());
+}
+
+#[tauri::command]
+async fn take_add_prompts(s: State<'_, AppState>) -> Res<Vec<serde_json::Value>> {
+    Ok(std::mem::take(&mut *s.prompts.lock().unwrap()))
+}
 
 #[tauri::command]
 async fn list_tasks(s: State<'_, AppState>) -> Res<Vec<TaskView>> {
@@ -40,6 +54,28 @@ async fn task_detail(s: State<'_, AppState>, id: u64) -> Res<Option<TaskDetail>>
 #[tauri::command]
 async fn add_download(s: State<'_, AppState>, req: AddRequest) -> Res<u64> {
     s.manager.add(req).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_downloads(s: State<'_, AppState>, requests: Vec<AddRequest>, group: Option<GroupTarget>) -> Res<BatchResult> {
+    s.manager.add_batch(requests, group).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn group_tasks(s: State<'_, AppState>, ids: Vec<u64>, group: Option<GroupTarget>) -> Res<()> {
+    s.manager.group_tasks(&ids, group).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rename_group(s: State<'_, AppState>, id: u64, name: String) -> Res<()> {
+    s.manager.rename_group(id, name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn manage_tasks(s: State<'_, AppState>, ids: Vec<u64>, action: TaskAction) -> Res<()> {
+    // Bulk removal always keeps completed files.
+    s.manager.manage_tasks(&ids, action);
+    Ok(())
 }
 
 #[tauri::command]
@@ -153,9 +189,9 @@ async fn hf_inspect(s: State<'_, AppState>, repo: String, token: Option<String>)
 
 /// Queue the chosen files of a Hugging Face repository.
 #[tauri::command]
-async fn hf_add(s: State<'_, AppState>, repo: String, paths: Vec<String>, token: Option<String>, dir: Option<String>) -> Res<devidm_engine::hf::Added> {
+async fn hf_add(s: State<'_, AppState>, repo: String, paths: Vec<String>, token: Option<String>, dir: Option<String>, start_paused: Option<bool>) -> Res<devidm_engine::hf::Added> {
     let dir = dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
-    s.manager.hf_add(&repo, &paths, token.as_deref(), dir).await.map_err(|e| e.to_string())
+    s.manager.hf_add_with_options(&repo, &paths, token.as_deref(), dir, start_paused.unwrap_or(false)).await.map_err(|e| e.to_string())
 }
 
 /// Download/update yt-dlp and FFmpeg into Devidm's data folder (checksum-verified).
@@ -202,21 +238,22 @@ async fn clip_action(app: AppHandle, s: State<'_, AppState>, action: String) -> 
     let Some(hit) = hit else { return Ok(()) };
     if action == "options" {
         // Video links: open the Add dialog with the quality choices already being fetched.
-        show_main(&app);
-        let _ = app.emit_to("main", "devidm://prompt-add", serde_json::json!({ "url": hit.url, "media_hint": true, "source": "clipboard" }));
+        prompt_add(&app, serde_json::json!({ "url": hit.url, "media_hint": true, "source": "clipboard" }));
         return Ok(());
     }
-    if !matches!(action.as_str(), "now" | "queue") || hit.kind != clipboard::Kind::File || s.manager.find_duplicate(&hit.url).is_some() {
+    if !matches!(action.as_str(), "now" | "queue") || hit.kind != clipboard::Kind::File {
         return Ok(());
     }
     s.manager
-        .add(AddRequest { url: hit.url, source: Some("clipboard".into()), start_paused: action == "queue", ..Default::default() })
+        .add_batch(vec![AddRequest {
+            url: hit.url, source: Some("clipboard".into()), start_paused: action == "queue", ..Default::default()
+        }], None)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
 fn task_path(s: &AppState, id: u64) -> Res<(PathBuf, TaskView)> {
-    let t = s.manager.list().into_iter().find(|t| t.id == id).ok_or("task not found")?;
+    let t = s.manager.task(id).ok_or("task not found")?;
     let p = t.path.clone().ok_or("file not created yet")?;
     Ok((p, t))
 }
@@ -240,8 +277,12 @@ async fn open_file(s: State<'_, AppState>, id: u64, confirmed: bool) -> Res<()> 
 
 #[tauri::command]
 async fn show_in_folder(s: State<'_, AppState>, id: u64) -> Res<()> {
-    let t = s.manager.list().into_iter().find(|t| t.id == id).ok_or("task not found")?;
-    reveal(t.path.as_deref().filter(|p| p.exists()), &t.dir)
+    let t = s.manager.task(id).ok_or("task not found")?;
+    let file = t.path.as_deref().filter(|p| p.exists() && t.status == TaskStatus::Completed);
+    if file.is_none() {
+        std::fs::create_dir_all(&t.dir).map_err(|e| e.to_string())?;
+    }
+    reveal(file, &t.dir)
 }
 
 #[tauri::command]
@@ -369,12 +410,12 @@ fn handle_engine_event(app: &AppHandle, ev: &Event) {
     let state = app.state::<AppState>();
     match ev {
         Event::Tick { tasks, total_speed } => {
-            let (done, total): (u64, u64) = tasks
+            let (done, total): (u128, u128) = tasks
                 .iter()
-                .filter_map(|t| t.total.map(|tot| (t.downloaded, tot)))
+                .filter_map(|t| t.total.map(|tot| (t.downloaded as u128, tot as u128)))
                 .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             if let Some(w) = app.get_webview_window("main") {
-                let progress = if total > 0 { Some(done * 100 / total) } else { None };
+                let progress = (done * 100).checked_div(total).map(|p| p.min(100) as u64);
                 let _ = w.set_progress_bar(ProgressBarState {
                     status: Some(if progress.is_some() { ProgressBarStatus::Normal } else { ProgressBarStatus::Indeterminate }),
                     progress,
@@ -397,7 +438,7 @@ fn handle_engine_event(app: &AppHandle, ev: &Event) {
                 .body(format!("{} — {}", task.name, task.error.clone().unwrap_or_default()))
                 .show();
         }
-        Event::QueueIdle => {
+        Event::QueueIdle { completed } => {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_progress_bar(ProgressBarState { status: Some(ProgressBarStatus::None), progress: None });
             }
@@ -410,7 +451,7 @@ fn handle_engine_event(app: &AppHandle, ev: &Event) {
                 let _ = a.save(&state.data_dir);
                 action
             };
-            if action != "none" {
+            if *completed && action != "none" && !state.manager.has_active() {
                 let _ = app.notification().builder().title("All downloads finished").body(match action.as_str() {
                     "shutdown" => "Shutting down in 60 seconds (run `shutdown /a` to cancel).",
                     "hibernate" => "Hibernating now.",
@@ -434,8 +475,10 @@ fn spawn_scheduler(app: AppHandle) {
             if !sched.enabled {
                 continue;
             }
-            let now = chrono::Local::now().format("%H:%M").to_string();
-            let key = format!("{now}");
+            // A schedule with no stop time still needs to fire on the following day.
+            let local = chrono::Local::now();
+            let now = local.format("%H:%M").to_string();
+            let key = local.format("%F %H:%M").to_string();
             if key == last_fired {
                 continue;
             }
@@ -476,6 +519,7 @@ pub fn run() {
                 app_settings: Mutex::new(app_settings),
                 quitting: false.into(),
                 clip: clipboard::ClipState::new(),
+                prompts: Mutex::new(Vec::new()),
             });
             clipboard::spawn(app.handle().clone());
 
@@ -490,7 +534,11 @@ pub fn run() {
                                 handle_engine_event(&handle, &ev);
                                 let _ = handle.emit("devidm://event", &ev);
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                // Recover the full list if many short downloads completed between frames.
+                                let tasks = handle.state::<AppState>().manager.list();
+                                let _ = handle.emit("devidm://event", Event::Snapshot { tasks });
+                            }
                             Err(_) => break,
                         }
                     }
@@ -521,12 +569,16 @@ pub fn run() {
                             show_main(&handle);
                             ipc::IpcResponse::ok(None)
                         }
+                        "review" => {
+                            let links = match ipc::review_links(&req.urls) {
+                                Ok(v) => v,
+                                Err(e) => return ipc::IpcResponse::err(e),
+                            };
+                            prompt_add(&handle, serde_json::json!({ "url": links, "source": "browser" }));
+                            ipc::IpcResponse::ok(None)
+                        }
                         "add" => {
                             let Some(url) = req.url.clone() else { return ipc::IpcResponse::err("missing url") };
-                            // The same link is already waiting, running or paused: don't add a twin.
-                            if let Some(existing) = state.manager.find_duplicate(&url) {
-                                return ipc::IpcResponse::ok(Some(existing.id));
-                            }
                             let mut headers = Vec::new();
                             if let Some(r) = req.referrer.filter(|r| r.starts_with("http")) {
                                 headers.push(("Referer".to_string(), r));
@@ -545,14 +597,16 @@ pub fn run() {
                                 ..Default::default()
                             };
                             if state.app_settings.lock().unwrap().confirm_browser_downloads {
-                                show_main(&handle);
-                                let _ = handle.emit("devidm://prompt-add", serde_json::json!({
+                                if let Some(existing) = state.manager.find_duplicate(&add.url) {
+                                    return ipc::IpcResponse::ok(Some(existing.id));
+                                }
+                                prompt_add(&handle, serde_json::json!({
                                     "url": add.url, "file_name": add.file_name, "headers": add.headers, "source": add.source
                                 }));
                                 ipc::IpcResponse::ok(None)
                             } else {
-                                match state.manager.add(add) {
-                                    Ok(id) => ipc::IpcResponse::ok(Some(id)),
+                                match state.manager.add_batch(vec![add], None) {
+                                    Ok(batch) => ipc::IpcResponse::ok(batch.ids.first().or(batch.skipped.first()).copied()),
                                     Err(e) => ipc::IpcResponse::err(e.to_string()),
                                 }
                             }
@@ -622,8 +676,13 @@ pub fn run() {
             #[cfg(debug_assertions)]
             updates::verify_update_only,
             list_tasks,
+            take_add_prompts,
             task_detail,
             add_download,
+            add_downloads,
+            group_tasks,
+            rename_group,
+            manage_tasks,
             pause_task,
             resume_task,
             pause_all,
@@ -675,7 +734,7 @@ pub(crate) fn debug_browser_args() -> Option<String> {
     #[cfg(debug_assertions)]
     {
         let port = std::env::var("DEVIDM_DEBUG_PORT").ok().filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))?;
-        return Some(format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"));
+        Some(format!("--remote-debugging-port={port}"))
     }
     #[cfg(not(debug_assertions))]
     None

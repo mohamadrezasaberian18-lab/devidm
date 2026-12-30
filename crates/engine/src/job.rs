@@ -2,9 +2,9 @@
 //! → crash-safe checkpoints → size/hash verification → atomic finalisation.
 
 use crate::error::{EngineError, Result};
-use crate::fsutil::{self, meta_path_for, part_path_for, sanitize_filename, unique_path, write_all_at};
+use crate::fsutil::{self, meta_path_for, part_path_for, sanitize_filename, write_all_at};
 use crate::limiter::RateLimiter;
-use crate::probe::{self, parse_content_range_start, parse_content_range_total, ProbeInfo};
+use crate::probe::{self, ProbeInfo};
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -22,13 +22,13 @@ const WRITE_BUF: usize = 512 * 1024;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const INITIAL_CONNECTIONS: usize = 4;
 /// How often the connection controller samples aggregate throughput.
-const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+const SAMPLE_EVERY: Duration = Duration::from_millis(300);
 /// Speed must rise by this factor after adding connections to count as an improvement.
 const GAIN_THRESHOLD: f64 = 1.10;
 /// Consecutive non-improving steps before the link is treated as saturated.
 const PLATEAU_STEPS: u32 = 2;
-/// While saturated, probe again with more connections after this many samples.
-const REPROBE_AFTER: u32 = 20;
+/// Retry a saturated link after ten seconds, independent of timer jitter.
+const REPROBE_SECS: f64 = 10.0;
 /// If the last step raised speed at least this fraction of linearly, double next time.
 const LINEAR_EFFICIENCY: f64 = 0.7;
 
@@ -91,7 +91,10 @@ impl Segment {
         self.done || (self.end != UNKNOWN && self.pos > self.end)
     }
     pub fn len(&self) -> Option<u64> {
-        (self.end != UNKNOWN).then(|| self.end + 1 - self.start)
+        (self.end != UNKNOWN).then(|| (self.end + 1).saturating_sub(self.start))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == Some(0)
     }
 }
 
@@ -114,17 +117,34 @@ impl Checkpoint {
     }
 
     /// Can we safely continue writing into the existing part file?
-    fn still_valid_for(&self, info: &ProbeInfo) -> bool {
-        let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        };
-        self.accepts_ranges
-            && info.accepts_ranges
-            && self.total.is_some()
-            && self.total == info.total
-            && same(&self.etag, &info.etag)
-            && same(&self.last_modified, &info.last_modified)
+    fn still_valid_for(&self, info: &ProbeInfo, url: &str) -> bool {
+        if !self.accepts_ranges
+            || !info.accepts_ranges
+            || self.total != info.total
+            || self.etag != info.etag
+            || self.last_modified != info.last_modified
+            || (self.url != url && self.etag.is_none() && self.last_modified.is_none())
+        {
+            return false;
+        }
+        // Split segments are appended out of order. Never resume from a checkpoint
+        // with gaps, overlaps, or cursors outside the pre-sized part file.
+        let mut segments: Vec<_> = self.segments.iter().collect();
+        segments.sort_unstable_by_key(|s| s.start);
+        let mut offset = 0;
+        for s in segments {
+            if s.start != offset
+                || s.end == UNKNOWN
+                || s.end < s.start
+                || s.done
+                || s.pos < s.start
+                || s.pos > s.end + 1
+            {
+                return false;
+            }
+            offset = s.end + 1;
+        }
+        self.total == Some(offset)
     }
 }
 
@@ -196,6 +216,9 @@ struct Ctx {
     client: Client,
     url: String,
     headers: header::HeaderMap,
+    initial: Mutex<Option<reqwest::Response>>,
+    etag: Option<String>,
+    last_modified: Option<String>,
     file: Arc<File>,
     shared: Arc<JobShared>,
     cancel: CancellationToken,
@@ -224,9 +247,17 @@ pub async fn run(
     let url = probe::parse_url(&cfg.url)?;
     shared.set_phase(Phase::Probing);
     let mut attempt = 0u32;
-    let info = loop {
+    let first_bytes = if resume_path.is_some() {
+        Some(1) // validate the saved file before scheduling the missing ranges
+    } else if cfg.connections <= 1 {
+        None // a single stream can reuse the entire response, regardless of file size
+    } else {
+        Some(cfg.min_segment.clamp(64 * 1024, 1024 * 1024))
+    };
+    let (info, response) = loop {
         let r = tokio::select! {
-            r = probe::probe(client, &url, &cfg.headers) => r,
+            r = tokio::time::timeout(cfg.stall_timeout, probe::begin(client, &url, &cfg.headers, first_bytes)) =>
+                r.unwrap_or_else(|_| Err(EngineError::Stalled(cfg.stall_timeout.as_secs()))),
             _ = cancel.cancelled() => return Err(EngineError::Cancelled),
         };
         match r {
@@ -244,14 +275,25 @@ pub async fn run(
     };
     *shared.info.lock().unwrap() = Some(info.clone());
 
+    let initial = if resume_path.is_none() || !info.accepts_ranges { Some(response) } else { None };
     let mut checkpoint = None;
+    let mut reservation = None;
     let final_path = match resume_path {
         Some(p) => {
             let meta = meta_path_for(&p);
             match Checkpoint::load(&meta) {
-                Some(cp) if part_path_for(&p).exists() && cp.still_valid_for(&info) => checkpoint = Some(cp),
-                Some(_) => shared.notice("Server file changed or does not support resuming; restarting from the beginning."),
-                None if part_path_for(&p).exists() => shared.notice("No valid checkpoint found; restarting from the beginning."),
+                Some(cp)
+                    if cp.still_valid_for(&info, &cfg.url)
+                        && std::fs::metadata(part_path_for(&p)).is_ok_and(|f| Some(f.len()) == info.total) =>
+                {
+                    checkpoint = Some(cp)
+                }
+                Some(_) => {
+                    shared.notice("Server file changed or does not support resuming; restarting from the beginning.")
+                }
+                None if part_path_for(&p).exists() => {
+                    shared.notice("No valid checkpoint found; restarting from the beginning.")
+                }
                 None => {}
             }
             p
@@ -259,7 +301,11 @@ pub async fn run(
         None => {
             tokio::fs::create_dir_all(&cfg.dir).await?;
             let name = cfg.file_name.as_deref().map(sanitize_filename).unwrap_or_else(|| info.filename.clone());
-            unique_path(&cfg.dir, &name)
+            let dir = cfg.dir.clone();
+            let (path, file) =
+                tokio::task::spawn_blocking(move || fsutil::reserve_part(&dir, &name)).await.expect("reserve part")?;
+            reservation = Some(file);
+            path
         }
     };
     if let Some(parent) = final_path.parent() {
@@ -271,10 +317,19 @@ pub async fn run(
 
     let file = {
         let fresh = checkpoint.is_none();
+        let checkpoint_path = meta.clone();
         let part = part.clone();
         let total = info.total;
         tokio::task::spawn_blocking(move || -> std::io::Result<File> {
-            let f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(fresh).open(&part)?;
+            // A restart must invalidate the old checkpoint *before* truncating data.
+            // A crash between truncation and the next save must not restore stale offsets.
+            if fresh && reservation.is_none() {
+                forget_checkpoint(&checkpoint_path)?;
+            }
+            let f = match reservation {
+                Some(file) => file,
+                None => std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(fresh).open(&part)?,
+            };
             if fresh {
                 set_sparse(&f);
             }
@@ -302,19 +357,33 @@ pub async fn run(
             .collect(),
         // Plan only as many pieces as the connections we start with; more appear by
         // splitting when connections are added. Fewer requests = friendlier to rate limits.
-        None => plan_segments(info.total, info.accepts_ranges, cfg.connections.clamp(1, INITIAL_CONNECTIONS), cfg.min_segment),
+        None => plan_segments(
+            info.total,
+            info.accepts_ranges,
+            cfg.connections.clamp(1, INITIAL_CONNECTIONS),
+            cfg.min_segment,
+        ),
     };
     let already: u64 = segments.iter().map(|s| s.pos - s.start).sum();
     shared.downloaded.store(already, Ordering::Relaxed);
     shared.total.store(info.total.unwrap_or(UNKNOWN), Ordering::Relaxed);
     *shared.segments.lock().unwrap() = segments;
 
-    let workers = if info.accepts_ranges { cfg.connections.clamp(1, 64) } else { 1 };
+    // Never open more connections than the file can use.
+    let workers = if info.accepts_ranges {
+        let segments = (info.total.unwrap_or(0) / cfg.min_segment.max(64 * 1024)).max(1);
+        cfg.connections.clamp(1, 64).min(segments as usize)
+    } else {
+        1
+    };
     let job_cancel = cancel.child_token();
     let ctx = Arc::new(Ctx {
         client: client.clone(),
         url: info.final_url.clone(),
         headers: probe::headers_for_final(&url, &info.final_url, &cfg.headers),
+        initial: Mutex::new(initial),
+        etag: info.etag.clone(),
+        last_modified: info.last_modified.clone(),
         file: file.clone(),
         shared: shared.clone(),
         cancel: job_cancel.clone(),
@@ -341,7 +410,8 @@ pub async fn run(
 
     shared.set_phase(Phase::Downloading);
     let saver = {
-        let (shared, file, meta, tpl, stop) = (shared.clone(), file.clone(), meta.clone(), cp_template.clone(), job_cancel.clone());
+        let (shared, file, meta, tpl, stop) =
+            (shared.clone(), file.clone(), meta.clone(), cp_template.clone(), job_cancel.clone());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -371,15 +441,24 @@ pub async fn run(
     }
     let mut ctl = RampController::new(shared.downloaded.load(Ordering::Relaxed));
     let mut sample = tokio::time::interval(SAMPLE_EVERY);
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     sample.tick().await;
+    let mut last_sample = std::time::Instant::now();
+    let mut previous_bytes = shared.downloaded.load(Ordering::Relaxed);
     let mut failure: Option<EngineError> = None;
     loop {
         let res = tokio::select! {
             r = set.join_next() => match r { Some(r) => r, None => break },
             _ = sample.tick(), if spawned < workers => {
                 let can_grow = !ctx.throttle_noticed.load(Ordering::Relaxed) && !job_cancel.is_cancelled() && has_spare_work(&ctx);
-                let add = ctl.on_sample(shared.downloaded.load(Ordering::Relaxed), SAMPLE_EVERY.as_secs_f64(), spawned);
-                if can_grow && add > 0 {
+                let elapsed = last_sample.elapsed().as_secs_f64();
+                last_sample = std::time::Instant::now();
+                let bytes = shared.downloaded.load(Ordering::Relaxed);
+                let rate = bytes.saturating_sub(previous_bytes) as f64 / elapsed.max(0.001);
+                previous_bytes = bytes;
+                let at_limit = ctx.limiters.iter().any(|l| l.rate() > 0 && rate >= l.rate() as f64 * 0.9);
+                let add = ctl.on_sample(bytes, elapsed, spawned);
+                if can_grow && !at_limit && add > 0 {
                     for _ in 0..add.min(workers - spawned) {
                         spawn_worker(&mut set);
                         spawned += 1;
@@ -406,8 +485,12 @@ pub async fn run(
 
     let complete = shared.segments.lock().unwrap().iter().all(Segment::is_complete);
     if !complete || failure.is_some() || cancel.is_cancelled() {
-        // Keep the part file + checkpoint so the next run resumes.
-        save_checkpoint(&shared, &file, &meta, &cp_template).await?;
+        // A changed file or inconsistent byte offsets invalidate the saved ranges.
+        if matches!(failure, Some(EngineError::RemoteChanged | EngineError::BadRange)) {
+            forget_checkpoint(&meta)?;
+        } else {
+            save_checkpoint(&shared, &file, &meta, &cp_template).await?;
+        }
         shared.set_phase(Phase::Idle);
         return Err(failure.unwrap_or(EngineError::Cancelled));
     }
@@ -429,13 +512,13 @@ pub async fn run(
     };
     let on_disk = file.metadata()?.len();
     if on_disk != size || (info.total.is_some() && received != size) {
+        forget_checkpoint(&meta)?;
         return Err(EngineError::SizeMismatch { expected: size, actual: received.min(on_disk) });
     }
     {
         let f = file.clone();
         tokio::task::spawn_blocking(move || f.sync_all()).await.expect("join")?;
     }
-    drop(file);
 
     let want_hash = cfg.expected_sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
     let mut sha = None;
@@ -443,9 +526,16 @@ pub async fn run(
     if want_hash.is_some() || cfg.compute_sha256 {
         let p = part.clone();
         let c = cancel.clone();
-        let digest = tokio::task::spawn_blocking(move || sha256_file(&p, &c)).await.expect("join")?;
+        let result = tokio::task::spawn_blocking(move || sha256_file(&p, &c)).await.expect("join");
+        if result.is_err() {
+            save_checkpoint(&shared, &file, &meta, &cp_template).await?;
+            shared.set_phase(Phase::Idle);
+        }
+        let digest = result?;
         if let Some(want) = &want_hash {
             if *want != digest {
+                // Never trust a previous on-disk prefix after a checksum failure.
+                forget_checkpoint(&meta)?;
                 shared.set_phase(Phase::Idle);
                 return Err(EngineError::ChecksumMismatch { expected: want.clone(), actual: digest });
             }
@@ -455,14 +545,15 @@ pub async fn run(
     }
 
     // ---- finalisation ----
-    shared.set_phase(Phase::Finalizing);
-    let mut dest = final_path.clone();
-    if dest.exists() {
-        let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
-        let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        dest = unique_path(&dir, &name);
+    if cancel.is_cancelled() {
+        save_checkpoint(&shared, &file, &meta, &cp_template).await?;
+        shared.set_phase(Phase::Idle);
+        return Err(EngineError::Cancelled);
     }
-    tokio::fs::rename(&part, &dest).await?;
+    drop(file);
+    shared.set_phase(Phase::Finalizing);
+    let dest =
+        tokio::task::spawn_blocking(move || fsutil::finish_part(&part, &final_path)).await.expect("finish part")?;
     let _ = tokio::fs::remove_file(&meta).await;
     *shared.final_path.lock().unwrap() = Some(dest.clone());
     shared.set_phase(Phase::Idle);
@@ -494,6 +585,13 @@ pub fn plan_segments(total: Option<u64>, ranges: bool, connections: usize, min_s
     }
 }
 
+fn forget_checkpoint(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 async fn save_checkpoint(shared: &JobShared, file: &Arc<File>, meta: &Path, tpl: &Checkpoint) -> Result<()> {
     // Snapshot first, then fsync data, then write metadata: the checkpoint never claims
     // bytes that might still be sitting in the OS cache after a power loss.
@@ -518,44 +616,56 @@ async fn save_checkpoint(shared: &JobShared, file: &Arc<File>, meta: &Path, tpl:
     Ok(())
 }
 
+enum SegmentResult {
+    Finished,
+    Retired,
+}
+
 async fn worker(ctx: Arc<Ctx>) -> Result<()> {
     loop {
         if ctx.cancel.is_cancelled() {
             ctx.live_workers.fetch_sub(1, Ordering::Relaxed);
             return Err(EngineError::Cancelled);
         }
-        let Some(idx) = claim(&ctx) else {
-            ctx.live_workers.fetch_sub(1, Ordering::Relaxed);
-            return Ok(());
+        let idx = {
+            let mut segments = ctx.shared.segments.lock().unwrap();
+            let Some(idx) = claim(&ctx, &mut segments) else {
+                // Commit our exit while holding the same lock used to release a
+                // throttled range. Never leave a worker counting on a departed peer.
+                ctx.live_workers.fetch_sub(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            idx
         };
         let now = ctx.shared.active_connections.fetch_add(1, Ordering::Relaxed) + 1;
         ctx.shared.peak_connections.fetch_max(now, Ordering::Relaxed);
         let r = download_segment(&ctx, idx).await;
         ctx.shared.active_connections.fetch_sub(1, Ordering::Relaxed);
+        if matches!(r, Ok(SegmentResult::Retired)) {
+            // The range has already been released. A peer may own it now.
+            return Ok(());
+        }
         ctx.shared.segments.lock().unwrap()[idx].active = false;
-        match r {
-            // Retired by the server's connection limit: the segment is released for the
-            // surviving connections (live_workers was already decremented).
-            Err(EngineError::Throttled(_)) => return Ok(()),
-            Err(e) => {
-                ctx.live_workers.fetch_sub(1, Ordering::Relaxed);
-                return Err(e);
-            }
-            Ok(()) => {}
+        if let Err(e) = r {
+            ctx.live_workers.fetch_sub(1, Ordering::Relaxed);
+            return Err(e);
         }
     }
 }
 
-/// Called when the server answered 429/503. Returns true if this worker should retire.
-fn try_retire(ctx: &Ctx) -> bool {
-    let retired = ctx
-        .live_workers
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then(|| n - 1))
-        .is_ok();
-    if retired && !ctx.throttle_noticed.swap(true, Ordering::Relaxed) {
-        ctx.shared.notice("The server limits parallel connections; Devidm reduced the number of connections automatically.");
+/// Hand a throttled segment to another live connection. The final worker must
+/// retry or report the server's error, even if its retry budget is zero.
+fn try_retire(ctx: &Ctx, idx: usize) -> bool {
+    let mut segs = ctx.shared.segments.lock().unwrap();
+    if !ctx.throttle_noticed.swap(true, Ordering::Relaxed) {
+        ctx.shared.notice("The server limits parallel connections. Devidm stopped adding connections.");
     }
-    retired
+    if ctx.live_workers.load(Ordering::Relaxed) <= 1 {
+        return false;
+    }
+    ctx.live_workers.fetch_sub(1, Ordering::Relaxed);
+    segs[idx].active = false;
+    true
 }
 
 /// Is there work a new connection could take (an idle segment or a splittable one)?
@@ -563,12 +673,13 @@ fn has_spare_work(ctx: &Ctx) -> bool {
     let segs = ctx.shared.segments.lock().unwrap();
     segs.iter().any(|s| !s.active && !s.is_complete())
         || (ctx.accepts_ranges
-            && segs.iter().any(|s| s.active && s.end != UNKNOWN && (s.end + 1).saturating_sub(s.cursor) >= ctx.min_segment * 2))
+            && segs
+                .iter()
+                .any(|s| s.active && s.end != UNKNOWN && (s.end + 1).saturating_sub(s.cursor) >= ctx.min_segment * 2))
 }
 
 /// Take an idle unfinished segment, or split the largest in-flight one (work stealing).
-fn claim(ctx: &Ctx) -> Option<usize> {
-    let mut segs = ctx.shared.segments.lock().unwrap();
+fn claim(ctx: &Ctx, segs: &mut Vec<Segment>) -> Option<usize> {
     if let Some(i) = segs.iter().position(|s| !s.active && !s.is_complete()) {
         segs[i].active = true;
         return Some(i);
@@ -595,7 +706,7 @@ fn claim(ctx: &Ctx) -> Option<usize> {
     Some(segs.len() - 1)
 }
 
-async fn download_segment(ctx: &Ctx, idx: usize) -> Result<()> {
+async fn download_segment(ctx: &Ctx, idx: usize) -> Result<SegmentResult> {
     let mut attempts = 0u32;
     loop {
         let (pos, end, complete) = {
@@ -603,10 +714,15 @@ async fn download_segment(ctx: &Ctx, idx: usize) -> Result<()> {
             (s.pos, s.end, s.is_complete())
         };
         if complete {
-            return Ok(());
+            return Ok(SegmentResult::Finished);
         }
         let err = match stream_range(ctx, idx, pos, end).await {
-            Ok(()) => return Ok(()),
+            // The first GET, or a server-imposed range size, may cover only a
+            // prefix of this segment. Continue at the committed offset immediately.
+            Ok(()) => {
+                attempts = 0;
+                continue;
+            }
             Err(e) => e,
         };
         // Bytes received but not written are lost; roll the cursor back.
@@ -628,8 +744,8 @@ async fn download_segment(ctx: &Ctx, idx: usize) -> Result<()> {
         if progressed {
             attempts = 0;
         }
-        if matches!(err, EngineError::Throttled(_)) && try_retire(ctx) {
-            return Err(err);
+        if matches!(err, EngineError::Throttled(_)) && try_retire(ctx, idx) {
+            return Ok(SegmentResult::Retired);
         }
         if matches!(err, EngineError::Cancelled) || !err.is_retryable() || attempts >= ctx.max_retries {
             return Err(err);
@@ -650,39 +766,68 @@ async fn download_segment(ctx: &Ctx, idx: usize) -> Result<()> {
 }
 
 async fn stream_range(ctx: &Ctx, idx: usize, pos: u64, end: u64) -> Result<()> {
-    let mut req = ctx.client.get(&ctx.url).headers(ctx.headers.clone());
-    if ctx.accepts_ranges {
-        let range = if end == UNKNOWN { format!("bytes={pos}-") } else { format!("bytes={pos}-{end}") };
-        req = req.header(header::RANGE, range);
-    }
-    let resp = tokio::select! {
-        r = tokio::time::timeout(ctx.stall, req.send()) => match r {
-            Ok(r) => r?,
-            Err(_) => return Err(EngineError::Stalled(ctx.stall.as_secs())),
-        },
-        _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+    // Only the worker owning offset zero can take the probe body. It is never reused
+    // on retry or as part of a range resumed at a different offset.
+    let first = if pos == 0 { ctx.initial.lock().unwrap().take() } else { None };
+    let resp = if let Some(first) = first {
+        first
+    } else {
+        let mut req = ctx.client.get(&ctx.url).headers(ctx.headers.clone());
+        if ctx.accepts_ranges {
+            let range = if end == UNKNOWN { format!("bytes={pos}-") } else { format!("bytes={pos}-{end}") };
+            req = req.header(header::RANGE, range);
+            if let Some(tag) = ctx.etag.as_ref().or(ctx.last_modified.as_ref()) {
+                req = req.header(header::IF_RANGE, tag);
+            }
+        }
+        tokio::select! {
+            r = tokio::time::timeout(ctx.stall, req.send()) => match r {
+                Ok(r) => r?,
+                Err(_) => return Err(EngineError::Stalled(ctx.stall.as_secs())),
+            },
+            _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+        }
     };
     let status = resp.status();
-    if ctx.accepts_ranges {
+    if !status.is_success() {
+        return Err(probe::status_error(status.as_u16()));
+    }
+    let response_end = if ctx.accepts_ranges {
         if status != StatusCode::PARTIAL_CONTENT {
-            if !status.is_success() {
-                return Err(probe::status_error(status.as_u16()));
-            }
-            // 200 to a range request: server stopped honouring ranges.
+            return Err(if ctx.etag.is_some() || ctx.last_modified.is_some() {
+                EngineError::RemoteChanged
+            } else {
+                EngineError::BadRange
+            });
+        }
+        let (start, last, total) = probe::response_range(resp.headers())?;
+        if start != pos {
             return Err(EngineError::BadRange);
         }
-        let cr = resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        if parse_content_range_start(cr) != Some(pos) {
+        let differs = |name, expected: &Option<String>| {
+            resp.headers()
+                .get(name)
+                .zip(expected.as_ref())
+                .is_some_and(|(value, want)| value.as_bytes() != want.as_bytes())
+        };
+        if ctx.total != Some(total)
+            || differs(header::ETAG, &ctx.etag)
+            || differs(header::LAST_MODIFIED, &ctx.last_modified)
+        {
+            return Err(EngineError::RemoteChanged);
+        }
+        last
+    } else {
+        if status == StatusCode::PARTIAL_CONTENT {
             return Err(EngineError::BadRange);
         }
-        if let (Some(t), Some(expect)) = (parse_content_range_total(cr), ctx.total) {
-            if t != expect {
+        if let (Some(t), Some(n)) = (ctx.total, resp.content_length()) {
+            if t != n {
                 return Err(EngineError::RemoteChanged);
             }
         }
-    } else if !status.is_success() {
-        return Err(probe::status_error(status.as_u16()));
-    }
+        end
+    };
 
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
@@ -711,13 +856,25 @@ async fn stream_range(ctx: &Ctx, idx: usize, pos: u64, end: u64) -> Result<()> {
         let (take, reached_end) = {
             let mut segs = ctx.shared.segments.lock().unwrap();
             let s = &mut segs[idx];
-            let allowed = if s.end == UNKNOWN { u64::MAX } else { (s.end + 1).saturating_sub(s.cursor) };
+            let until = s.end.min(response_end);
+            let allowed = if until == UNKNOWN { u64::MAX } else { (until + 1).saturating_sub(s.cursor) };
             let take = (chunk.len() as u64).min(allowed) as usize;
             s.cursor += take as u64;
-            (take, s.end != UNKNOWN && s.cursor > s.end)
+            (take, until != UNKNOWN && s.cursor > until)
         };
         for l in &ctx.limiters {
-            l.acquire(take).await;
+            if l.rate() == 0 {
+                continue;
+            }
+            tokio::select! {
+                _ = l.acquire(take) => {}
+                _ = ctx.cancel.cancelled() => {
+                    // This chunk has a reserved offset but has not been accounted for.
+                    ctx.shared.segments.lock().unwrap()[idx].cursor -= take as u64;
+                    flush(ctx, idx, &mut buf, &mut write_off).await?;
+                    return Err(EngineError::Cancelled);
+                }
+            }
         }
         buf.extend_from_slice(&chunk[..take]);
         ctx.shared.downloaded.fetch_add(take as u64, Ordering::Relaxed);
@@ -734,7 +891,7 @@ async fn stream_range(ctx: &Ctx, idx: usize, pos: u64, end: u64) -> Result<()> {
     if s.end == UNKNOWN {
         s.done = true;
         Ok(())
-    } else if s.pos > s.end {
+    } else if s.pos > s.end.min(response_end) {
         Ok(())
     } else {
         Err(EngineError::Io(std::io::Error::new(
@@ -748,10 +905,18 @@ async fn flush(ctx: &Ctx, idx: usize, buf: &mut Vec<u8>, off: &mut u64) -> Resul
     if buf.is_empty() {
         return Ok(());
     }
-    let data = std::mem::replace(buf, Vec::with_capacity(WRITE_BUF));
+    // Hand the allocation back to the worker after writing. Buffer capacity, including
+    // any growth needed for a chunk crossing the 512 KiB boundary, is reused.
+    let mut data = std::mem::take(buf);
     let len = data.len() as u64;
     let (file, at) = (ctx.file.clone(), *off);
-    tokio::task::spawn_blocking(move || write_all_at(&file, &data, at)).await.expect("write task panicked")?;
+    *buf = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        write_all_at(&file, &data, at)?;
+        data.clear();
+        Ok(data)
+    })
+    .await
+    .expect("write task panicked")?;
     *off += len;
     ctx.shared.segments.lock().unwrap()[idx].pos = *off;
     Ok(())
@@ -798,6 +963,76 @@ fn set_sparse(f: &File) {
 
 #[cfg(not(windows))]
 fn set_sparse(_f: &File) {}
+
+/// Decides how many connections to add from throughput samples (pure; unit-tested).
+///
+/// After each step it skips one sample (the new connections are still handshaking), then
+/// compares the next sample with the speed before the step. Near-linear scaling doubles
+/// the connections, a smaller gain adds 50%, and no gain re-measures; two samples in a row
+/// without gain mean the line (or the server) is saturated, so growth stops. While
+/// saturated it re-probes every ~10 s, because conditions change.
+pub(crate) struct RampController {
+    last_bytes: u64,
+    /// Speed before the last step, and the connection count it was measured with.
+    base: f64,
+    base_conns: usize,
+    stale: u32,
+    warmup: bool,
+    saturated_for: Option<f64>,
+}
+
+impl RampController {
+    pub(crate) fn new(bytes: u64) -> Self {
+        Self { last_bytes: bytes, base: 0.0, base_conns: 0, stale: 0, warmup: true, saturated_for: None }
+    }
+
+    /// Feed the downloaded-byte counter; returns how many connections to add now.
+    pub(crate) fn on_sample(&mut self, bytes: u64, secs: f64, current: usize) -> usize {
+        let speed = bytes.saturating_sub(self.last_bytes) as f64 / secs.max(1e-3);
+        self.last_bytes = bytes;
+        let half = (current / 2).max(2);
+        if self.warmup {
+            self.warmup = false;
+            return 0;
+        }
+        if let Some(n) = self.saturated_for.as_mut() {
+            *n += secs;
+            if *n < REPROBE_SECS {
+                return 0;
+            }
+            self.saturated_for = None;
+            self.stale = PLATEAU_STEPS - 1; // one miss re-saturates
+            return self.step(speed, current, half);
+        }
+        if speed <= 0.0 {
+            return 0;
+        }
+        if self.base_conns == 0 {
+            return self.step(speed, current, half); // first measurement: baseline
+        }
+        let ratio = speed / self.base.max(1.0);
+        if ratio >= GAIN_THRESHOLD {
+            let added = current.saturating_sub(self.base_conns).max(1) as f64 / self.base_conns as f64;
+            let efficiency = (ratio - 1.0) / added;
+            let add = if efficiency >= LINEAR_EFFICIENCY { current } else { half };
+            self.stale = 0;
+            return self.step(speed, current, add);
+        }
+        // No gain: measure again before deciding (a single window can be noisy).
+        self.stale += 1;
+        if self.stale >= PLATEAU_STEPS {
+            self.saturated_for = Some(0.0);
+        }
+        0
+    }
+
+    fn step(&mut self, speed: f64, current: usize, add: usize) -> usize {
+        self.base = speed;
+        self.base_conns = current;
+        self.warmup = true;
+        add
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -867,72 +1102,5 @@ mod tests {
         assert_eq!(plan_segments(Some(1000), true, 8, 1024 * 1024).len(), 1);
         assert_eq!(plan_segments(Some(0), true, 8, 1024).len(), 0);
         assert_eq!(plan_segments(None, false, 8, 1024)[0].end, UNKNOWN);
-    }
-}
-
-/// Decides how many connections to add from throughput samples (pure; unit-tested).
-///
-/// After each step it skips one sample (the new connections are still handshaking), then
-/// compares the next sample with the speed before the step. Near-linear scaling doubles
-/// the connections, a smaller gain adds 50%, and no gain re-measures; two samples in a row
-/// without gain mean the line (or the server) is saturated, so growth stops. While
-/// saturated it re-probes every ~10 s, because conditions change.
-pub(crate) struct RampController {
-    last_bytes: u64,
-    /// Speed before the last step, and the connection count it was measured with.
-    base: f64,
-    base_conns: usize,
-    stale: u32,
-    warmup: bool,
-    saturated_for: Option<u32>,
-}
-
-impl RampController {
-    pub(crate) fn new(bytes: u64) -> Self {
-        Self { last_bytes: bytes, base: 0.0, base_conns: 0, stale: 0, warmup: true, saturated_for: None }
-    }
-
-    /// Feed the downloaded-byte counter; returns how many connections to add now.
-    pub(crate) fn on_sample(&mut self, bytes: u64, secs: f64, current: usize) -> usize {
-        let speed = bytes.saturating_sub(self.last_bytes) as f64 / secs.max(1e-3);
-        self.last_bytes = bytes;
-        let half = (current / 2).max(2);
-        if self.warmup {
-            self.warmup = false;
-            return 0;
-        }
-        if let Some(n) = self.saturated_for.as_mut() {
-            *n += 1;
-            if *n < REPROBE_AFTER {
-                return 0;
-            }
-            self.saturated_for = None;
-            self.stale = PLATEAU_STEPS - 1; // one miss re-saturates
-            return self.step(speed, current, half);
-        }
-        if self.base_conns == 0 {
-            return self.step(speed, current, half); // first measurement: baseline
-        }
-        let ratio = speed / self.base.max(1.0);
-        if ratio >= GAIN_THRESHOLD {
-            let added = current.saturating_sub(self.base_conns).max(1) as f64 / self.base_conns as f64;
-            let efficiency = (ratio - 1.0) / added;
-            let add = if efficiency >= LINEAR_EFFICIENCY { current } else { half };
-            self.stale = 0;
-            return self.step(speed, current, add);
-        }
-        // No gain: measure again before deciding (a single window can be noisy).
-        self.stale += 1;
-        if self.stale >= PLATEAU_STEPS {
-            self.saturated_for = Some(0);
-        }
-        0
-    }
-
-    fn step(&mut self, speed: f64, current: usize, add: usize) -> usize {
-        self.base = speed;
-        self.base_conns = current;
-        self.warmup = true;
-        add
     }
 }

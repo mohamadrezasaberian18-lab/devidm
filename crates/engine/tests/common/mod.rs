@@ -10,9 +10,14 @@ use tokio::net::TcpListener;
 pub struct Faults {
     /// Ignore Range headers (always 200 + full body).
     pub no_range: AtomicBool,
+    /// Cap the length of a 206 response, regardless of how much the client asked for.
+    pub range_limit: AtomicU64,
+    /// Faults for later requests without relying on sleep timing.
+    pub later_status: AtomicU32,
+    pub later_etag: AtomicU32,
     /// Omit Content-Length (forces unknown-size streaming).
     pub no_length: AtomicBool,
-    /// For the next N responses, close the connection after `cut_after` body bytes.
+    /// For the first N requests, close the connection after `cut_after` body bytes.
     pub cut_responses: AtomicU32,
     pub cut_after: AtomicU64,
     /// Sleep this many ms per 64 KiB written (throttling).
@@ -93,7 +98,8 @@ pub async fn start(body: Vec<u8>) -> TestServer {
                             break;
                         }
                     }
-                    f.requests.fetch_add(1, Ordering::SeqCst);
+                    let request_index = f.requests.fetch_add(1, Ordering::SeqCst);
+                    let first = request_index == 0;
                     let text = String::from_utf8_lossy(&req).to_string();
                     let body = b.lock().unwrap().clone();
                     let max = f.max_conns.load(Ordering::SeqCst);
@@ -105,7 +111,8 @@ pub async fn start(body: Vec<u8>) -> TestServer {
                         let _ = sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n").await;
                         continue;
                     }
-                    let status = f.status.load(Ordering::SeqCst);
+                    let later_status = f.later_status.load(Ordering::SeqCst);
+                    let status = if !first && later_status != 0 { later_status } else { f.status.load(Ordering::SeqCst) };
                     if status != 0 {
                         let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
                         let _ = sock.write_all(resp.as_bytes()).await;
@@ -116,7 +123,9 @@ pub async fn start(body: Vec<u8>) -> TestServer {
                         .find(|l| l.to_ascii_lowercase().starts_with("range:"))
                         .and_then(|l| l.split_once('=').map(|(_, r)| r.trim().to_string()));
                     let total = body.len() as u64;
-                    let etag = format!("\"v{}\"", f.etag_gen.load(Ordering::SeqCst));
+                    let later_etag = f.later_etag.load(Ordering::SeqCst);
+                    let generation = if !first && later_etag != 0 { later_etag } else { f.etag_gen.load(Ordering::SeqCst) };
+                    let etag = format!("\"v{generation}\"");
                     let (code, start, end) = match range.filter(|_| !f.no_range.load(Ordering::SeqCst) && total > 0) {
                         Some(r) => {
                             let (s, e) = r.split_once('-').unwrap();
@@ -127,7 +136,8 @@ pub async fn start(body: Vec<u8>) -> TestServer {
                                 let _ = sock.write_all(resp.as_bytes()).await;
                                 continue;
                             }
-                            (206, s, e)
+                            let limit = f.range_limit.load(Ordering::SeqCst);
+                            (206, s, if limit == 0 { e } else { e.min(s.saturating_add(limit - 1)) })
                         }
                         None => (200, 0, total.saturating_sub(1)),
                     };
@@ -153,8 +163,7 @@ pub async fn start(body: Vec<u8>) -> TestServer {
                     }
                     let slice = if total == 0 { &body[0..0] } else { &body[start as usize..=end as usize] };
                     let is_probe = text.to_ascii_lowercase().contains("range: bytes=0-0");
-                    let cut = if !is_probe && f.cut_responses.load(Ordering::SeqCst) > 0 {
-                        f.cut_responses.fetch_sub(1, Ordering::SeqCst);
+                    let cut = if !is_probe && request_index < f.cut_responses.load(Ordering::SeqCst) {
                         Some(f.cut_after.load(Ordering::SeqCst) as usize)
                     } else {
                         None

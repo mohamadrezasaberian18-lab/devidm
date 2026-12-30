@@ -298,3 +298,139 @@ async fn stops_adding_connections_when_line_is_full() {
     // and the line must still be used fully: 24 MiB at 3 MiB/s = 8 s
     assert!(t.elapsed() < Duration::from_secs(11), "took {:?}", t.elapsed());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_the_first_response_for_small_and_non_range_files() {
+    for (no_range, size) in [(false, 192 * 1024), (true, 2 * 1024 * 1024)] {
+        let body = random_bytes(size, 51);
+        let srv = start(body.clone()).await;
+        srv.faults.no_range.store(no_range, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(&cfg(srv.url("first.bin"), dir.path())).await.unwrap();
+        assert_eq!(srv.faults.requests.load(Ordering::SeqCst), 1);
+        assert!(std::fs::read(out.path).unwrap() == body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_first_request_continues_at_the_next_byte_without_retry() {
+    // Too small for two workers, but larger than the first 256 KiB range.
+    let body = random_bytes(384 * 1024 + 17, 52);
+    let srv = start(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(srv.url("large.bin"), dir.path());
+    c.max_retries = 0;
+    let out = run(&c).await.unwrap();
+    assert_eq!(srv.faults.requests.load(Ordering::SeqCst), 2);
+    assert!(std::fs::read(out.path).unwrap() == body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pausing_with_a_low_speed_limit_is_immediate_and_recoverable() {
+    let body = random_bytes(1024 * 1024, 53);
+    let srv = start(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = cfg(srv.url("limited.bin"), dir.path());
+    let client = build_client(&ClientOptions::default()).unwrap();
+    let shared = JobShared::new();
+    let limiter = Arc::new(RateLimiter::new(1024));
+    let cancel = CancellationToken::new();
+    let job = {
+        let (client, cfg, state, token, limit) = (client.clone(), c.clone(), shared.clone(), cancel.clone(), limiter.clone());
+        tokio::spawn(async move { job::run(&client, &cfg, state, None, token, vec![limit]).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while shared.active_connections.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), job).await.unwrap().unwrap();
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert!(shared.downloaded.load(Ordering::Relaxed) <= body.len() as u64);
+    limiter.set_rate(0);
+    let path = shared.final_path.lock().unwrap().clone();
+    let out = job::run(&client, &c, JobShared::new(), path, CancellationToken::new(), vec![limiter]).await.unwrap();
+    assert!(std::fs::read(out.path).unwrap() == body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifting_a_limit_wakes_an_existing_waiter() {
+    let limiter = Arc::new(RateLimiter::new(10));
+    let waiter = {
+        let limiter = limiter.clone();
+        tokio::spawn(async move { limiter.acquire(1_000_000).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    limiter.set_rate(0);
+    tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_changed_entity_mid_transfer_even_when_size_matches() {
+    let srv = start(random_bytes(1024 * 1024, 54)).await;
+    srv.faults.range_limit.store(256 * 1024, Ordering::SeqCst);
+    srv.faults.later_etag.store(2, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(srv.url("change.bin"), dir.path());
+    c.connections = 1;
+    let err = run(&c).await.unwrap_err();
+    assert!(matches!(err, EngineError::RemoteChanged), "{err}");
+    assert!(!dir.path().join("test file.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn throttled_last_worker_reports_failure_instead_of_pause() {
+    let srv = start(random_bytes(512 * 1024, 55)).await;
+    srv.faults.range_limit.store(256 * 1024, Ordering::SeqCst);
+    srv.faults.later_status.store(429, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(srv.url("throttled.bin"), dir.path());
+    c.connections = 1;
+    c.max_retries = 0;
+    let err = run(&c).await.unwrap_err();
+    assert!(matches!(err, EngineError::Throttled(429)), "{err}");
+}
+
+#[tokio::test]
+async fn single_connection_reuses_one_open_ended_get_for_a_large_file() {
+    let body = random_bytes(3 * 1024 * 1024 + 17, 823);
+    let srv = start(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(srv.url("large.bin"), dir.path());
+    c.connections = 1;
+    let out = run(&c).await.unwrap();
+    assert_eq!(srv.faults.requests.load(Ordering::SeqCst), 1);
+    assert!(std::fs::read(out.path).unwrap() == body);
+}
+
+#[tokio::test]
+async fn a_failed_hash_invalidates_even_a_complete_checkpoint() {
+    use devidm_engine::fsutil::{meta_path_for, part_path_for};
+    use sha2::Digest;
+    let body = random_bytes(384 * 1024, 832);
+    let srv = start(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(srv.url("verified.bin"), dir.path());
+    c.expected_sha256 = Some(hex::encode(sha2::Sha256::digest(&body)));
+    let path = dir.path().join("verified.bin");
+    let part = part_path_for(&path);
+    let meta = meta_path_for(&path);
+    std::fs::write(&part, vec![0; body.len()]).unwrap();
+    let cp = serde_json::json!({
+        "version": 1, "url": &c.url, "accepts_ranges": true, "total": body.len(),
+        "etag": "\"v0\"", "last_modified": null,
+        "segments": [{"start":0, "pos":body.len(), "end":body.len() - 1}]
+    });
+    std::fs::write(&meta, serde_json::to_vec(&cp).unwrap()).unwrap();
+    let client = build_client(&ClientOptions::default()).unwrap();
+    let resume = || job::run(&client, &c, JobShared::new(), Some(path.clone()), CancellationToken::new(), vec![]);
+    let err = resume().await.unwrap_err();
+    assert!(matches!(err, EngineError::ChecksumMismatch { .. }), "{err}");
+    assert!(!meta.exists());
+    assert!(!path.exists());
+    let verified = resume().await.unwrap();
+    assert!(verified.checksum_verified);
+    assert!(std::fs::read(verified.path).unwrap() == body);
+}

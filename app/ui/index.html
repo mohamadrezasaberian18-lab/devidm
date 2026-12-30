@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Devidm</title>
+  <link rel="icon" type="image/svg+xml" href="mark.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -16,14 +17,16 @@
   </div>
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
+      <button id="nav-toggle" class="icon subtle" aria-label="Toggle navigation" aria-expanded="false" data-icon="menu"></button>
       <span class="brand-mark" data-logo="mark" data-tauri-drag-region></span>
       <span data-tauri-drag-region>Devidm</span>
     </div>
-    <div class="search" data-tauri-drag-region>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
-      <input id="search" type="search" placeholder="Search downloads" autocomplete="off" spellcheck="false" />
+    <div class="search">
+      <span data-icon="search"></span>
+      <input id="search" type="search" placeholder="Search downloads or groups" aria-label="Search downloads or groups" autocomplete="off" spellcheck="false" />
       <kbd>Ctrl K</kbd>
     </div>
+    <button class="subtle" id="open-dir" title="Open downloads folder" aria-label="Open downloads folder"><span data-icon="folder"></span><span>Open folder</span></button>
     <div class="winctl">
       <button id="win-min" aria-label="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
       <button id="win-max" aria-label="Maximize"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7"/></svg></button>
@@ -32,104 +35,122 @@
   </header>
 
   <div class="shell">
-    <nav class="sidebar">
-      <button class="primary add" id="btn-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New download<kbd>Ctrl N</kbd></button>
-      <div class="nav-group">
-        <a class="nav active" data-filter="all"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>All<span class="count" data-count="all"></span></a>
-        <a class="nav" data-filter="active"><svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>Downloading<span class="count" data-count="active"></span></a>
-        <a class="nav" data-filter="waiting"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>Paused &amp; queued<span class="count" data-count="waiting"></span></a>
-        <a class="nav" data-filter="completed"><svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>Completed<span class="count" data-count="completed"></span></a>
-        <a class="nav" data-filter="failed"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.5M12 16h.01"/></svg>Needs attention<span class="count" data-count="failed"></span></a>
+    <div id="nav-scrim"></div>
+    <nav class="sidebar" aria-label="Downloads">
+      <button class="primary add" id="btn-add"><span data-icon="plus"></span>New download<kbd>Ctrl N</kbd></button>
+      <div class="sidebar-scroll">
+        <div class="nav-group">
+          <button class="nav active" data-filter="all"><span data-icon="all"></span>All downloads<span class="count" data-count="all"></span></button>
+          <button class="nav" data-filter="active"><span data-icon="download"></span>Downloading<span class="count" data-count="active"></span></button>
+          <button class="nav" data-filter="waiting"><span data-icon="waiting"></span>Paused &amp; queued<span class="count" data-count="waiting"></span></button>
+          <button class="nav" data-filter="completed"><span data-icon="complete"></span>Completed<span class="count" data-count="completed"></span></button>
+          <button class="nav" data-filter="failed"><span data-icon="alert"></span>Failed<span class="count" data-count="failed"></span></button>
+          <button class="nav" data-filter="groups"><span data-icon="layers"></span>Groups<span class="count" data-count="groups"></span></button>
+        </div>
+        <details open class="category-nav">
+          <summary class="nav-label">Categories<span data-icon="chevron"></span></summary>
+          <div class="nav-group" id="categories"></div>
+        </details>
       </div>
-      <div class="nav-label">Categories</div>
-      <div class="nav-group" id="categories"></div>
-      <div class="spacer"></div>
-      <div class="nav-group">
-        <a class="nav" data-view="browser"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.5 2.6 2.5 13.4 0 16M12 4c-2.5 2.6-2.5 13.4 0 16"/></svg>Browser<span class="dot" id="browser-dot"></span></a>
-        <a class="nav" data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>Settings</a>
-      </div>
-      <div class="sidebar-foot">
-        <div class="foot-speed" id="foot-speed">Idle</div>
-        <div class="foot-sub" id="foot-sub">Devidm</div>
+      <div class="nav-group nav-bottom">
+        <button class="nav" data-view="browser"><span data-icon="globe"></span>Browser<span class="dot" id="browser-dot"></span></button>
+        <button class="nav" data-view="settings"><span data-icon="settings"></span>Settings</button>
       </div>
     </nav>
 
     <main class="main">
-      <!-- downloads view -->
       <section class="view" id="view-downloads">
         <div class="view-head">
-          <div>
+          <div class="list-heading">
             <h1 id="list-title">All downloads</h1>
-            <p class="sub" id="list-sub">—</p>
+            <span class="sub" id="list-sub"></span>
           </div>
+          <button class="primary" id="quick-add"><span data-icon="plus"></span>New</button>
           <div class="actions">
-            <button class="ghost" id="btn-resume-all" title="Resume all"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></svg>Resume all</button>
-            <button class="ghost" id="btn-pause-all" title="Pause all"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>Pause all</button>
-            <label class="select-wrap" title="One-time action when the queue finishes">
-              <span>When done</span>
-              <select id="after-completion">
-                <option value="none">Do nothing</option>
-                <option value="notify">Notify</option>
-                <option value="sleep">Sleep</option>
-                <option value="hibernate">Hibernate</option>
-                <option value="shutdown">Shut down</option>
-              </select>
-            </label>
-            <button class="ghost icon" id="btn-clear" title="Clear completed from list (files are kept)"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12"/></svg></button>
+            <button class="ghost" id="btn-resume-all" title="Resume all paused and failed downloads"><span data-icon="play"></span>Resume all</button>
+            <button class="ghost" id="btn-pause-all" title="Pause all running and queued downloads"><span data-icon="pause"></span>Pause all</button>
+            <button class="ghost icon" id="btn-options" title="Queue options" aria-label="Queue options" aria-expanded="false" data-icon="more"></button>
+          </div>
+        </div>
+        <div class="chart-card" aria-label="Overall transfer activity">
+          <div class="speed-stat">
+            <span class="label"><span data-icon="download"></span>Download speed</span>
+            <div class="big" id="stat-speed">0 <span>B/s</span></div>
+            <span class="peak">Peak <b id="stat-peak">—</b></span>
+          </div>
+          <div class="graph">
+            <canvas id="chart" height="62" tabindex="0" aria-label="Download speed over the last minute. Use the arrow keys to inspect samples." aria-describedby="chart-value"></canvas>
+            <span class="hidden" id="chart-value"></span>
+            <div class="timescale"><span>60s ago</span><span>30s</span><span>Now</span></div>
+          </div>
+          <div class="stat"><span class="label"><span data-icon="activity"></span>Active</span>
+            <strong id="stat-active">0</strong><span id="stat-queued">0 queued</span>
+          </div>
+          <div class="stat" title="Estimated time remaining for active downloads"><span class="label"><span data-icon="clock"></span>Active ETA</span>
+            <strong id="stat-time">—</strong><span id="stat-remaining">No transfers</span>
           </div>
         </div>
 
-        <div class="chart-card">
-          <div class="chart-stats">
-            <div><span class="label">Total speed</span><span class="big" id="stat-speed">0 B/s</span></div>
-            <div><span class="label">Active</span><span class="mid" id="stat-active">0</span></div>
-            <div><span class="label">Remaining</span><span class="mid" id="stat-remaining">—</span></div>
-            <div><span class="label">Peak (60 s)</span><span class="mid" id="stat-peak">—</span></div>
+        <div class="queue">
+          <div class="table-head file-grid">
+            <input id="select-all" type="checkbox" aria-label="Select all visible downloads" />
+            <button data-sort="name">File name<span></span></button>
+            <button data-sort="size" class="size-col">Size<span></span></button>
+            <button data-sort="progress">Progress<span></span></button>
+            <button data-sort="speed">Speed<span></span></button>
+            <button data-sort="added" title="Sort by date added">Newest<span data-icon="down"></span></button>
+            <div class="selection-actions hidden" id="selection-actions">
+              <strong id="selected-count"></strong>
+              <button data-multi="pause"><span data-icon="pause"></span>Pause</button>
+              <button data-multi="resume"><span data-icon="play"></span>Resume</button>
+              <button data-multi="group"><span data-icon="layers"></span>Group</button>
+              <button data-multi="remove" title="Remove from list" aria-label="Remove from list" data-icon="trash"></button>
+              <button data-multi="cancel" title="Clear selection" aria-label="Clear selection" data-icon="close"></button>
+            </div>
           </div>
-          <canvas id="chart" height="96"></canvas>
-        </div>
-
-        <div class="list" id="list"></div>
-        <div class="empty" id="empty">
-          <span class="empty-mark" data-logo="loader"></span>
-          <h2>No downloads here</h2>
-          <p>Paste a link with <kbd>Ctrl V</kbd>, drop one onto this window, or use “Download with Devidm” in your browser.</p>
+          <div class="list" id="list"></div>
+          <div class="empty" id="empty">
+            <div class="drop-art"><span data-icon="link"></span><span data-icon="download"></span></div>
+            <h2 id="empty-title">Drop links here</h2>
+            <p id="empty-hint">Paste a link or drop several to create a download group.</p>
+            <button class="primary" id="empty-add">New download</button>
+          </div>
         </div>
       </section>
 
       <!-- settings view -->
       <section class="view hidden" id="view-settings">
-        <div class="view-head"><div><h1>Settings</h1><p class="sub">Changes apply immediately to new connections.</p></div>
+        <div class="view-head"><div><h1>Settings</h1><p class="sub">Save to apply your download and app preferences.</p></div>
           <div class="actions"><button class="primary" id="btn-save-settings">Save changes</button></div></div>
         <div class="settings">
           <div class="card">
             <h3>Downloads</h3>
-            <div class="field"><label>Download folder</label><div class="row"><input id="s-dir" type="text" spellcheck="false" /><button class="ghost" id="s-dir-pick">Browse</button></div></div>
-            <div class="toggle-row"><div><b>Organize by category</b><p>Video, Music, Archives, Documents, Programs, Images go to their own sub-folders.</p></div><input type="checkbox" class="switch" id="s-organize" /></div>
+            <div class="field"><label for="s-dir">Download folder</label><div class="row"><input id="s-dir" type="text" spellcheck="false" /><button class="ghost" id="s-dir-pick">Browse</button></div></div>
+            <div class="toggle-row"><div><b><label for="s-organize">Organize by category</label></b><p>Video, Music, Archives, Documents, Programs, Images go to their own sub-folders.</p></div><input type="checkbox" class="switch" id="s-organize" /></div>
             <div class="grid2">
-              <div class="field"><label>Simultaneous downloads</label><input id="s-concurrent" type="number" min="1" max="32" /></div>
-              <div class="field"><label>Max connections per download</label><input id="s-conns" type="number" min="1" max="32" /></div>
-              <div class="field"><label>Speed limit (KB/s, 0 = unlimited)</label><input id="s-limit" type="number" min="0" /></div>
-              <div class="field"><label>Retries per connection</label><input id="s-retries" type="number" min="0" max="100" /></div>
+              <div class="field"><label for="s-concurrent">Simultaneous downloads</label><input id="s-concurrent" type="number" min="1" max="32" /></div>
+              <div class="field"><label for="s-conns">Max connections per download</label><input id="s-conns" type="number" min="1" max="32" /></div>
+              <div class="field"><label for="s-limit">Speed limit (KB/s, 0 = unlimited)</label><input id="s-limit" type="number" min="0" /></div>
+              <div class="field"><label for="s-retries">Retries per connection</label><input id="s-retries" type="number" min="0" max="100" /></div>
             </div>
-            <div class="toggle-row"><div><b>Compute SHA-256 for every download</b><p>Shown in details. Downloads with a supplied checksum are always verified.</p></div><input type="checkbox" class="switch" id="s-sha" /></div>
-            <div class="toggle-row"><div><b>Resume unfinished downloads on start</b><p>Recovers automatically after a crash, restart or power loss.</p></div><input type="checkbox" class="switch" id="s-autoresume" /></div>
+            <div class="toggle-row"><div><b><label for="s-sha">Compute SHA-256 for every download</label></b><p>Shown in details. Downloads with a supplied checksum are always verified.</p></div><input type="checkbox" class="switch" id="s-sha" /></div>
+            <div class="toggle-row"><div><b><label for="s-autoresume">Resume unfinished downloads on start</label></b><p>Recovers automatically after a crash, restart or power loss.</p></div><input type="checkbox" class="switch" id="s-autoresume" /></div>
           </div>
           <div class="card">
             <h3>Network</h3>
-            <div class="field"><label>Proxy (blank = system proxy)</label><input id="s-proxy" type="text" placeholder="http://host:8080 or socks5://host:1080" spellcheck="false" /></div>
-            <div class="field"><label>User agent</label><input id="s-ua" type="text" spellcheck="false" /></div>
+            <div class="field"><label for="s-proxy">Proxy (blank = system proxy)</label><input id="s-proxy" type="text" placeholder="http://host:8080 or socks5://host:1080" spellcheck="false" /></div>
+            <div class="field"><label for="s-ua">User agent</label><input id="s-ua" type="text" spellcheck="false" /></div>
             <div class="grid2">
-              <div class="field"><label>Stall timeout (seconds)</label><input id="s-stall" type="number" min="5" max="600" /></div>
-              <div class="toggle-row compact"><div><b>IPv4 only</b></div><input type="checkbox" class="switch" id="s-ipv4" /></div>
+              <div class="field"><label for="s-stall">Stall timeout (seconds)</label><input id="s-stall" type="number" min="5" max="600" /></div>
+              <div class="toggle-row compact"><div><b><label for="s-ipv4">IPv4 only</label></b></div><input type="checkbox" class="switch" id="s-ipv4" /></div>
             </div>
           </div>
           <div class="card">
             <h3>Schedule</h3>
-            <div class="toggle-row"><div><b>Run downloads on a schedule</b><p>Resume everything at the start time and pause at the stop time, daily.</p></div><input type="checkbox" class="switch" id="s-sched" /></div>
+            <div class="toggle-row"><div><b><label for="s-sched">Run downloads on a schedule</label></b><p>Resume everything at the start time and pause at the stop time, daily.</p></div><input type="checkbox" class="switch" id="s-sched" /></div>
             <div class="grid2">
-              <div class="field"><label>Start</label><input id="s-sched-start" type="time" /></div>
-              <div class="field"><label>Stop (optional)</label><input id="s-sched-stop" type="time" /></div>
+              <div class="field"><label for="s-sched-start">Start</label><input id="s-sched-start" type="time" /></div>
+              <div class="field"><label for="s-sched-stop">Stop (optional)</label><input id="s-sched-stop" type="time" /></div>
             </div>
           </div>
           <div class="card">
@@ -139,16 +160,16 @@
             <div class="field"><label>Animations</label>
               <div class="seg" id="s-motion"><button data-v="system">Follow Windows</button><button data-v="full">Always animate</button><button data-v="reduced">Reduce</button></div>
               <p class="fine" id="s-motion-note"></p></div>
-            <div class="toggle-row"><div><b>Keep running in the tray when closed</b></div><input type="checkbox" class="switch" id="s-tray" /></div>
-            <div class="toggle-row"><div><b>Notify when a download completes</b></div><input type="checkbox" class="switch" id="s-notify" /></div>
-            <div class="toggle-row"><div><b>Offer to download copied links</b><p>When you copy a link to a file, ask whether to download it. The clipboard is read only when it changes, nothing is stored or sent, and copies marked private by password managers are skipped.</p></div><input type="checkbox" class="switch" id="s-clip" /></div>
+            <div class="toggle-row"><div><b><label for="s-tray">Keep running in the tray when closed</label></b></div><input type="checkbox" class="switch" id="s-tray" /></div>
+            <div class="toggle-row"><div><b><label for="s-notify">Notify when a download completes</label></b></div><input type="checkbox" class="switch" id="s-notify" /></div>
+            <div class="toggle-row"><div><b><label for="s-clip">Offer to download copied links</label></b><p>When you copy a link to a file, ask whether to download it. The clipboard is read only when it changes, nothing is stored or sent, and copies marked private by password managers are skipped.</p></div><input type="checkbox" class="switch" id="s-clip" /></div>
             <div class="field" id="upd"><label>Updates</label>
               <div class="upd-row"><span id="upd-state">Version …</span><button class="ghost" id="upd-check">Check now</button><button class="primary hidden" id="upd-install">Install and restart</button></div>
               <div class="bar hidden" id="upd-bar"><i></i></div>
               <p class="fine" id="upd-note"></p></div>
-            <div class="toggle-row"><div><b>Check for updates automatically</b><p>Looks at Devidm’s GitHub releases when the app starts. Nothing is downloaded or installed until you click Install. Updates are signed; one that fails verification is refused.</p></div><input type="checkbox" class="switch" id="s-autoupd" /></div>
-            <div class="toggle-row"><div><b>Start-up animation</b><p>Show the animated Devidm logo while the app opens. Click it to skip. Applies on the next start.</p></div><input type="checkbox" class="switch" id="s-intro" /></div>
-            <div class="toggle-row"><div><b>Ask before starting browser downloads</b><p>Show the download dialog instead of starting immediately.</p></div><input type="checkbox" class="switch" id="s-confirm" /></div>
+            <div class="toggle-row"><div><b><label for="s-autoupd">Check for updates automatically</label></b><p>Looks at Devidm’s GitHub releases when the app starts. Nothing is downloaded or installed until you click Install. Updates are signed; one that fails verification is refused.</p></div><input type="checkbox" class="switch" id="s-autoupd" /></div>
+            <div class="toggle-row"><div><b><label for="s-intro">Start-up animation</label></b><p>Show the animated Devidm logo while the app opens. Click it to skip. Applies on the next start.</p></div><input type="checkbox" class="switch" id="s-intro" /></div>
+            <div class="toggle-row"><div><b><label for="s-confirm">Ask before starting browser downloads</label></b><p>Show the download dialog instead of starting immediately.</p></div><input type="checkbox" class="switch" id="s-confirm" /></div>
             <p class="fine" id="about">Devidm</p>
           </div>
         </div>
@@ -171,7 +192,7 @@
               <li><b>Firefox:</b> open <code>about:debugging#/runtime/this-firefox</code>, choose <i>Load Temporary Add-on</i> and select <code>manifest.json</code> in the extension folder.</li>
               <li>Click <b>Connect browsers</b> above, then the Devidm toolbar button should show <i>Connected</i>.</li>
             </ol>
-            <p class="fine">Store listings (Chrome Web Store, Edge Add-ons, Firefox AMO) require publisher accounts and review; until then the extension is installed from the folder above.</p>
+            <p class="fine">To add a group, select links on a page and choose <b>Review selected links in Devidm</b> from the right-click menu. You can also paste links into the extension popup.</p>
           </div>
         </div>
       </section>
@@ -185,25 +206,90 @@
       <div class="drawer-body">
         <div class="d-progress"><div class="bar"><i id="d-bar"></i></div><div class="d-progress-row"><span id="d-pct">0%</span><span id="d-bytes">—</span></div></div>
         <div class="d-actions" id="d-actions"></div>
-        <div class="d-section"><h4>Segments</h4><canvas id="d-segments" height="28"></canvas><p class="fine" id="d-seg-caption">—</p></div>
+        <div class="d-section" id="d-segment-section"><h4>Segments</h4><canvas id="d-segments" height="28"></canvas><p class="fine" id="d-seg-caption">—</p></div>
         <div class="d-section"><h4>Transfer</h4><dl class="kv" id="d-kv"></dl></div>
         <div class="d-section hidden" id="d-diag"><h4>Diagnosis</h4><div class="diag" id="d-diag-body"></div></div>
         <div class="d-section hidden" id="d-refresh"><h4>Refresh address</h4><div class="row"><input id="d-refresh-url" type="text" placeholder="Paste a fresh link to the same file" spellcheck="false" /><button class="ghost" id="d-refresh-go">Use</button></div></div>
-        <div class="d-section"><h4>Limits for this download</h4><div class="grid2">
-          <div class="field"><label>Speed (KB/s, 0 = none)</label><input id="d-limit" type="number" min="0" /></div>
-          <div class="field"><label>Connections</label><input id="d-conns" type="number" min="1" max="32" /></div></div>
-          <button class="ghost small" id="d-limits-save">Apply</button></div>
-        <div class="d-section"><h4>Server response</h4><dl class="kv mono" id="d-headers"></dl></div>
+        <div class="d-section" id="d-limit-section"><h4>Limits for this download</h4><div class="grid2">
+          <div class="field"><label for="d-limit">Speed (KB/s, 0 = none)</label><input id="d-limit" type="number" min="0" /></div>
+          <div class="field"><label for="d-conns">Max connections</label><input id="d-conns" type="number" min="1" max="32" /></div></div>
+          <button class="ghost small" id="d-limits-save">Apply</button>
+          <p class="fine">Connection changes apply on the next start or resume.</p></div>
+        <div class="d-section" id="d-server-section"><h4>Server response</h4><dl class="kv mono" id="d-headers"></dl></div>
       </div>
     </aside>
   </div>
 
-  <div class="modal-backdrop hidden" id="modal">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="m-title">
+  <footer class="statusbar">
+    <span class="status-summary"><i></i><span id="foot-sub">Ready</span></span>
+    <button id="drop-hint" class="subtle"><span data-icon="link"></span>Drop links anywhere or paste <kbd>Ctrl V</kbd></button>
+    <button id="speed-settings" class="subtle" title="Change speed limit"><span data-icon="gauge"></span><span id="foot-speed">Unlimited</span></button>
+  </footer>
+
+  <div class="popover hidden" id="queue-options">
+    <label class="field" for="after-completion">When the queue finishes
+      <select id="after-completion">
+        <option value="none">Do nothing</option>
+        <option value="notify">Notify</option>
+        <option value="sleep">Sleep</option>
+        <option value="hibernate">Hibernate</option>
+        <option value="shutdown">Shut down</option>
+      </select>
+    </label>
+    <button id="btn-clear"><span data-icon="trash"></span>Clear completed</button>
+  </div>
+  <div class="popover hidden" id="row-menu"></div>
+
+  <dialog class="modal compact-modal" id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-copy">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-copy"></p>
+    <div class="field hidden" id="target-field">
+      <label for="target-group">Group</label>
+      <select id="target-group"></select>
+    </div>
+    <div class="field hidden" id="confirm-field">
+      <label for="confirm-input">Group name</label>
+      <input id="confirm-input" maxlength="80" autocomplete="off" />
+    </div>
+    <label class="check hidden" id="also-delete"><input type="checkbox" id="delete-file" />Also delete the finished file from disk</label>
+    <div class="modal-actions"><button class="ghost" id="confirm-cancel">Cancel</button><button class="primary" id="confirm-ok">OK</button></div>
+  </dialog>
+  <div id="drop-overlay" aria-hidden="true">
+    <div><span data-icon="link"></span><strong>Drop links to review</strong><p>One link or a whole group</p></div>
+  </div>
+  <dialog class="modal" id="modal" aria-labelledby="m-title">
+    <div class="modal-head">
       <h2 id="m-title">New download</h2>
-      <div class="field"><label>Address</label><textarea id="m-url" rows="3" placeholder="https://… (one per line for several files)" spellcheck="false"></textarea></div>
-      <div class="row gap"><button class="ghost small" id="m-media-fetch" type="button">Video &amp; audio options</button><span class="fine" id="mm-hint">For video sites: choose quality, audio only, subtitles.</span></div>
-      <div class="row gap"><button class="ghost small" id="m-hf-fetch" type="button">Hugging Face model</button><span class="fine">Paste a model page or owner/name: choose GGUF quantisation, weights, tokenizer.</span></div>
+      <button id="m-close" class="icon subtle" aria-label="Close dialog" data-icon="close"></button>
+    </div>
+    <div class="modal-body">
+      <div class="field link-input">
+        <div class="field-top"><label for="m-url">Download links</label>
+          <button class="subtle" id="m-import"><span data-icon="Documents"></span>Import list</button>
+          <input type="file" id="m-list-file" accept=".txt,.url,.webloc,.csv" multiple hidden />
+        </div>
+        <textarea id="m-url" rows="3" placeholder="Paste or drop links here, one or more at a time" spellcheck="false" autofocus></textarea>
+        <div class="field-top review-summary">
+          <div id="m-summary" aria-live="polite"></div>
+          <button type="button" class="subtle hidden" id="m-select-links">Select all</button>
+        </div>
+        <div id="m-pages" class="review-pages hidden">
+          <input type="search" id="m-find" placeholder="Find in list" aria-label="Find in link list" autocomplete="off" />
+          <span id="m-range" aria-live="polite"></span>
+          <button type="button" class="ghost icon" id="m-prev" title="Previous links" aria-label="Previous links" data-icon="chevron"></button>
+          <button type="button" class="ghost icon" id="m-next" title="Next links" aria-label="Next links" data-icon="chevron"></button>
+        </div>
+        <div class="link-review hidden" id="m-review"></div>
+      </div>
+      <div class="row gap" id="m-special">
+        <button class="ghost small" id="m-media-fetch" type="button"><span data-icon="Video"></span>Video &amp; audio options</button>
+        <button class="ghost small" id="m-hf-fetch" type="button"><span data-icon="Models"></span>Hugging Face model</button>
+      </div>
+      <div class="grid2" id="m-group-options">
+        <div class="field"><label for="m-group">Download group</label><select id="m-group"></select></div>
+        <div class="field hidden" id="m-group-field"><label for="m-group-name">Group name</label>
+          <input id="m-group-name" maxlength="80" autocomplete="off" placeholder="My downloads" /></div>
+      </div>
       <div class="media-box hidden" id="m-hf">
         <div class="media-title" id="mh-title"></div>
         <div class="fine" id="mh-sub"></div>
@@ -235,20 +321,27 @@
         <label class="check"><input type="checkbox" id="mm-sb" /> Skip sponsor segments (SponsorBlock)</label>
         <label class="check hidden" id="mm-list-row"><input type="checkbox" id="mm-list" /> Download the whole playlist (<span id="mm-list-n"></span> videos)</label>
       </div>
-      <div class="field"><label>Save to</label><div class="row"><input id="m-dir" type="text" placeholder="Automatic (by category)" spellcheck="false" /><button class="ghost" id="m-dir-pick">Browse</button></div></div>
-      <div class="grid2" id="m-file-opts">
-        <div class="field"><label>File name</label><input id="m-name" type="text" placeholder="From server" spellcheck="false" /></div>
-        <div class="field"><label>Connections</label><input id="m-conns" type="number" min="1" max="32" placeholder="Default" /></div>
-      </div>
-      <div class="field" id="m-sha-field"><label>Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verifies the file after download" spellcheck="false" /></div>
-      <div class="toggle-row compact"><div><b>Add paused</b></div><input type="checkbox" class="switch" id="m-paused" /></div>
-      <p class="error-text hidden" id="m-error"></p>
-      <div class="modal-actions"><button class="ghost" id="m-cancel">Cancel</button><button class="primary" id="m-ok">Download</button></div>
+      <div class="field"><label for="m-dir">Save to</label><div class="row"><input id="m-dir" type="text" placeholder="Automatic (by category)" spellcheck="false" /><button class="ghost" id="m-dir-pick">Browse</button></div></div>
+      <details id="m-file-opts" class="advanced">
+        <summary>Advanced options <span data-icon="chevron"></span></summary>
+        <div class="grid2">
+          <div class="field" id="m-name-field"><label for="m-name">File name</label><input id="m-name" type="text" placeholder="From server" spellcheck="false" /></div>
+          <div class="field"><label for="m-conns">Max connections per file</label><input id="m-conns" type="number" min="1" max="32" placeholder="Automatic" /></div>
+        </div>
+        <div class="field" id="m-sha-field"><label for="m-sha">Expected SHA-256 (optional)</label><input id="m-sha" type="text" placeholder="Verify the file after download" spellcheck="false" /></div>
+      </details>
+      <p class="error-text hidden" id="m-error" role="alert"></p>
     </div>
-  </div>
+    <div class="modal-actions">
+      <label class="check"><input type="checkbox" class="switch" id="m-paused" /> Add paused</label>
+      <button class="ghost" id="m-cancel">Cancel</button><button class="primary" id="m-ok" title="Ctrl + Enter">Download</button>
+    </div>
+  </dialog>
 
-  <div class="toasts" id="toasts"></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
   <script src="brand.js"></script>
+  <script src="links.js"></script>
+  <script src="queue.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

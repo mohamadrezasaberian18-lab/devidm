@@ -1,8 +1,23 @@
 # Devidm
 
-A segmented, resumable internet download manager for Windows: Rust engine, Tauri v2 desktop app, Chromium/Firefox extension.
+Devidm is a Windows download manager with a Rust engine, a Tauri desktop window, a command-line client and a Chromium/Firefox extension. The source tree is based on v0.2.0.
 
-Status: **v0.1.0, a working foundation.** This README is the engineering report. It separates what was built and verified from what remains.
+## Try the interface
+
+Run `npm run preview` from the repository root with Node 20 or newer. Open [the sample queue](http://127.0.0.1:5173/) or [an empty queue](http://127.0.0.1:5173/?empty). You can also use `node scripts/preview.mjs 8080` to choose another port.
+
+The preview runs on loopback. Its queue, speed graph and settings use simulated data in the page and reset on refresh. Links entered there never start transfers. The mock bridge lives outside the desktop frontend. Use the Windows app for real downloads.
+
+## Work with downloads
+
+- Drop web links anywhere in the window, press **Ctrl+V**, or choose **New download**. The app always shows a review before adding pasted or dropped links. Dropping on a group heading targets that group.
+- **Import list** accepts plain text, CSV, Windows internet shortcuts (`.url`) and XML web bookmarks (`.webloc`) up to 1 MiB each. Use one URL per line in text files. Quote CSV cells containing commas.
+- Review skips repeated HTTP(S) addresses and links already running, queued or paused. Fragments are ignored for matching. Query strings are preserved. Lists over 50 entries have search and paging.
+- Several links default to a new named group. Choose an existing group or **No group** to change this. **Add paused** keeps files waiting until you resume. Group labels leave file paths unchanged.
+- Click a group name to collapse or expand it. Groups over 40 files start collapsed. The group bar tracks progress per file until every file size is known, then uses bytes. Use the group menu to rename, retry failed items, copy links or ungroup.
+- Check rows or use **Shift+click** to select a range. **Ctrl+A** selects all files in the current view, including collapsed members. Group actions on a filtered subset affect only the selected items. Bulk removal discards partial data and keeps finished files.
+- Select a file to see ranges, transfer limits, checksums and diagnostic information. **Ctrl+K** searches by name, group, website or URL. Use **Ctrl+N** for a new download, **Ctrl+Enter** to submit, and **Esc** to close a dialog or clear selection.
+- Hover over the speed chart or focus it and press the arrow keys to inspect samples. Active ETA estimates the time left for running files. Settings control the number of active files, the connection ceiling per file, speed limits, daily scheduling, theme and motion.
 
 ## Architecture
 
@@ -16,36 +31,27 @@ extension/                      MV3 extension (Chrome, Edge, Brave, Firefox 121+
 scripts/                        icon generator, extension key, native-host build, test servers
 ```
 
-**Why this stack:** Rust gives predictable memory use and safe concurrency for the engine. Tauri uses the system WebView2 instead of bundling Chromium, so the whole installer is **2.4 MB**. HTTP comes from reqwest/hyper with TLS through Windows SChannel (the OS certificate store; no OpenSSL). Downloads deliberately use **HTTP/1.1**: over HTTP/2 every range request would be multiplexed onto one TCP connection, sharing a single congestion window and any per-connection server cap, so extra connections could not add speed. Compression is deliberately disabled so byte offsets always refer to the file on disk.
+### Download engine
 
-**aria2 was considered and not used.** Running it as a sidecar would mean a JSON-RPC port on localhost, a second process to supervise, and less control over checkpoints and verification. A purpose-built engine was small enough to own outright.
+The desktop app uses the system WebView2 runtime. The Rust client uses Windows SChannel for TLS, HTTP/1.1 connections for byte ranges, and identity encoding so offsets refer to the bytes on disk.
 
-### Download engine (`crates/engine/src/job.rs`)
-1. **Probe:** `GET` with `Range: bytes=0-0` detects size, range support, ETag/Last-Modified, the `Content-Disposition` filename and the HTTP version. Retried with backoff.
-2. **Plan:** the file is split into as many segments as the starting connections (≥ 1 MiB each). The part file is created **sparse** (`FSCTL_SET_SPARSE`) and pre-sized, so writes far into a multi-GB file don't stall on NTFS zero-fill, and a full disk is reported immediately.
-3. **Workers:** each connection streams a byte range and writes at exact offsets (`seek_write`) through 512 KiB buffers on blocking threads. An idle worker **splits the largest remaining segment** (work stealing), so fast connections take work from slow ones.
-4. **Throughput-driven connections:** a download starts with 4 connections. Every 0.5 s a controller measures total speed. After each step it skips one sample while the new connections handshake, then compares the next sample with the speed before the step:
-   - near-linear gain: **double** the connections;
-   - smaller gain (at least 10%): add 50%;
-   - no gain twice in a row: the line or the server is saturated, so **stop adding**, and re-probe every 10 s in case conditions change.
+1. For a fresh download the engine requests up to the first MiB. A single-connection download requests the entire range. The first response supplies metadata and file data, including when a server ignores Range. Resumes use a one-byte probe to validate saved segments.
+2. Each worker writes at exact offsets through a reusable 512 KiB buffer. On Windows the engine marks the partial file sparse. Exclusive creation resolves simultaneous filename collisions. Final publication keeps existing files intact.
+3. Transfers start with up to four workers. A controller samples aggregate speed every 300 ms and lets new connections warm up before judging a change. It can double the count on near-linear gains, add half on smaller gains, or stop growing after consecutive misses. It checks again after about ten seconds. The desktop ceiling defaults to 16 connections, with a maximum of 32.
+4. Idle workers can take part of a long active range. When a server responds with 429 or 503, a worker can release its range to another worker. The last worker retries with backoff or reports the error. Global and per-file bandwidth limits use shared, cancellable token buckets.
+5. The engine saves segment offsets to `.devidm-meta` after syncing data. It checks the partial file length, coverage, ETag and Last-Modified before resume. A server without range support restarts interrupted files from zero. The final length and any expected SHA-256 must match before a file is marked complete.
 
-   The setting is a ceiling (default **16**, maximum 32), not a fixed count. A server that caps speed per connection gets as many connections as it takes to fill your line. A line that one connection already fills is not flooded with useless requests. On HTTP 429/503 a connection **retires and releases its segment**, growth stops for good, and no more splits are made. The last connection never retires; it backs off for at most 8 s. The peak count is shown in the details panel.
-5. **Retries:** exponential backoff per connection for network, 5xx, timeout and stall errors (30 s with no data). The retry counter resets whenever bytes arrive.
-6. **Checkpoints:** every 2 s: snapshot segments → `fsync` data → atomically replace `<file>.devidm-meta`. A checkpoint never claims bytes that could still be sitting in the OS cache.
-7. **Resume:** reuses the checkpoint only if size, ETag and Last-Modified still match. Otherwise it restarts from zero (never mixing old and new bytes) and records a notice. Servers without range support restart from zero on any interruption.
-8. **Finish:** the size must match exactly. An optional SHA-256 must match, or the file is **not** marked complete. Then `fsync`, and rename `.devidm-part` → final name. Existing files are never overwritten: the new file gets a `name (1).ext` suffix.
-
-The **manager** (`manager.rs`) handles the queue and concurrency limit, global and per-download speed limits (token bucket), pause/resume, refreshing an expired link, crash recovery (`tasks.json`, written atomically) and speed sampling (EMA, 2 Hz events).
+The queue manager validates an entire batch before allocating IDs, limits simultaneous downloads, and stores group membership with each task in `tasks.json`. A serialized writer combines pending saves and writes the file atomically. Active tasks emit progress twice a second. Pausing, removing, or failing work suppresses the successful-completion system action for that run.
 
 ### Browser path
 Extension → `runtime.sendNativeMessage("com.devidm.host")` → `devidm-nmh.exe` → per-user named pipe `\\.\pipe\devidm-<user>` → app.
 
 - The pipe rejects remote clients and is created with `first_pipe_instance`, so no other process can claim the name.
 - Every request must carry a random 256-bit token from `%APPDATA%\app.devidm.desktop\ipc.token`, compared in constant time.
-- Only `ping`, `add` and `show` are accepted.
-- **No TCP port is ever opened.**
-- The extension forwards the page's cookies, referrer and user agent, so downloads behind a login work.
-- If the app is unreachable, the download goes back to the browser.
+- The browser helper accepts only `ping`, `add`, `review` and `show`. The app uses a local named pipe for browser and CLI traffic.
+- Select text with web addresses on a page and choose **Review selected links in Devidm**, or paste or drop links in the extension popup. The manual review path forwards only URLs and opens the desktop dialog.
+- For a captured single download the extension can forward cookies, referrer and user agent. The app keeps request headers for unfinished downloads in its local history. It clears them after completion and when a replacement URL changes origin.
+- Browser capture pauses the original transfer until Devidm accepts it. If the handoff fails, the extension resumes that transfer and keeps future downloads in the browser until you reconnect. Opening the extension popup checks the connection again.
 
 ### Clipboard links (`app/src-tauri/src/clipboard.rs`)
 Copy a link to a file and a small non-focusable card offers **Download now**, **Add to queue** or **Ignore**; for a video-site link it offers **Choose quality**, which opens the video options.
@@ -70,10 +76,20 @@ Add dialog → **Hugging Face model** (or paste a model page and press Download)
 - The optional access token (gated or private models) is sent only to huggingface.co. It is stored with the task so a paused download can resume, in the same file as browser cookies for other downloads.
 - Repository names and file paths are validated; traversal paths (`..`, drive letters, backslashes) are refused.
 
-### Command line (`devidm-cli.exe`, installed next to Devidm.exe)
+### Command line (`devidm-cli.exe` beside the desktop executable)
 `devidm-cli get <url>` downloads on its own (no app needed). Every other command controls the **running app**, so the CLI, the window and the browser share one queue and history:
 `list`, `status <id>`, `add <url>…`, `video <url> [--inspect] [-q 1080p] [--audio mp3]`, `model <owner/name> [--list] [--preset Q4_K_M]`, `pause|resume <id>|--all`, `remove <id> [--delete-file]`, `wait <id>` (exit 0 completed, 1 failed), `stats`, `settings`. Add `--json` for scripts. Run `devidm-cli --help` for the full list (examples below write `devidm` for short; a source build produces `devidm.exe`).
 The CLI talks to the app over the same token-protected named pipe as the browser, through a separate `ctl` command that the browser's native host never forwards, so the extension cannot reach it. Gated-model tokens come from the `HF_TOKEN` environment variable (preferred over `--token`, which is visible in the process list).
+
+The CLI submits multiple URLs in one batch. Use `--group NAME` to create a named group, or `--group-id N` to add to an existing one. The list output includes group IDs. Replace the sample URLs and ID below with your own.
+
+```powershell
+devidm-cli add https://example.org/a.zip https://example.org/b.zip --group "Reference files" --paused
+devidm-cli list --group-id 1
+devidm-cli add https://example.org/c.zip --group-id 1 --paused
+devidm-cli resume --group-id 1
+devidm-cli pause --group-id 1
+```
 
 ### MCP server for AI assistants (`devidm mcp`)
 A local Model Context Protocol server on stdin/stdout. Register it with an MCP client, for example:
@@ -96,7 +112,27 @@ It is deliberately narrower than the CLI, because the caller is an assistant rat
 - Completed files are deleted only after an explicit "Delete file" choice.
 - No telemetry.
 
-## Verified results (on this machine, 2026-12-07)
+## Current verification
+
+On Windows x64, 88 Rust tests and 12 browser interface tests passed. Five optional network and media tests were skipped. A separate WebView2 test used the real desktop app, native messaging host and CLI to drop URLs, pause and restart the app, resume a group and verify the downloaded files. The interface tests simulate extension APIs for Chromium and Firefox. A separate Chromium test loaded the unpacked extension, dropped links into the popup and exercised capture with a local server. It simulated the native replies, verified a byte-exact fallback with one HTTP request and checked that a successful handoff cleared the browser copy.
+
+The unsigned local build was tested from both the extracted NSIS package and the extracted ZIP with a fresh data folder. Each copy downloaded four files as a group, matched their SHA-256 values, persisted its queue and exited cleanly. The WebView2 debug port stayed closed. These checks left the Windows installation and browser registration unchanged.
+
+### Download timings on 2026-12-30
+
+The table shows median elapsed time over five runs per Windows release binary against the same loopback HTTP server. The test alternated binary order and allowed up to 16 connections unless indicated. Times include process startup and final disk sync. All 50 files passed an independent SHA-256 check outside the timed interval.
+
+| Local test | Baseline `c33ce88` | Updated CLI |
+|---|---:|---:|
+| 192 KiB, 100 ms response delay | 245 ms | 138 ms |
+| 2 MiB, no byte ranges, 100 ms response delay | 242 ms | 134 ms |
+| 8 MiB, one connection, 100 ms response delay | 250 ms | 140 ms |
+| 40 MiB, 640 KiB/s per connection | 5,833 ms | 5,141 ms |
+| 256 MiB, unrestricted | 196 ms | 183 ms |
+
+Reusing the first response saved a request in the first three cases. The capped test exercises how quickly workers adapt to the server. Internet transfers still depend on the host, network and local disk. To repeat the comparison, run `node scripts/benchmark.mjs path/to/baseline.exe path/to/devidm-cli.exe`. Supplying one binary also works.
+
+## Historical results from 2026-12-07
 
 **Automated tests: 31 passing** (`cargo test --workspace --exclude devidm-app`)
 - 13 unit tests: filename sanitizing and traversal, Content-Disposition/RFC 6266 parsing, Content-Range, segment planning, categories, and the connection controller (climbs to the cap when each connection is capped, stops after one step on a saturated line, stops near line capacity, re-probes later).
@@ -122,22 +158,37 @@ So Devidm runs at the line's full speed. Extra connections only help when the *s
 
 **Installer (0.1.0, previous):** `dist/Devidm_0.1.0_x64-setup.exe` (NSIS, per-user, 2.41 MB, SHA-256 `29381d46…2d5ec9`), built from the final code above. The contents were checked with 7-Zip: app, `devidm-nmh.exe`, extension, uninstaller. It was installed silently (`/S`) on this machine: it creates the per-user install in `%LOCALAPPDATA%\Devidm`, a Start-menu shortcut and an uninstall entry, and the app launched and rendered correctly in its native window. **It is not code-signed**, so Windows SmartScreen will warn on first run.
 
-## Building
+## Building and testing on Windows
 
-Requirements: Rust (the GNU toolchain is used here), Node 20+, and WebView2 (built into Windows 11).
-On paths longer than about 200 characters, set `CARGO_TARGET_DIR` to a short folder to stay under Windows' path limit.
+Use stable Rust with a Windows linker, Node 20 or newer, npm and WebView2. Keep the Cargo target path short on Windows. The desktop app needs its two native helpers in `app/src-tauri/binaries`. The development and local build scripts compile those automatically.
 
 ```powershell
-npm install
-node scripts/build-nmh.mjs          # builds the native host into app/src-tauri/binaries
-npx tauri build                     # → target/release/bundle/nsis/Devidm_<ver>_x64-setup.exe
-cargo test --workspace --exclude devidm-app
-cargo run --release -p devidm-cli -- get <url> -c 16 --hash   # -c is the ceiling; the engine adds connections only while they help
+npm ci
+npm run preview                 # browser UI with an in-memory sample queue
+npm run dev                     # native desktop development build
+npm run icon                    # regenerate logo assets and installer artwork
+npm run build:local             # unsigned NSIS build without updater artifacts
 ```
 
-Browser setup: open Devidm → **Browser** → *Connect browsers* (writes per-user HKCU native-messaging keys). Then load `extension/` unpacked (Chromium) or as a temporary add-on (Firefox). The extension ID is fixed by the key in `manifest.json`: `jblbceieencnjmgcgmjgffhkckdfhdhb`.
+The installer goes into `target/release/bundle/nsis/`. The local override leaves the signed release settings in `tauri.conf.json` unchanged. The GNU linker may warn about multiple manifests if MinGW injects `default-manifest.o` alongside Tauri’s manifest. Use an MSVC toolchain or a GNU toolchain without the extra default manifest when packaging.
 
-### Added in this round (2026-12-09), and how each was verified
+```powershell
+npx playwright install chromium
+npm run test:ui
+npm run test:extension
+node scripts/build-nmh.mjs --debug
+cargo test --locked --workspace
+cargo build --locked -p devidm-app
+npm run test:desktop
+```
+
+The extension test uses a fresh Chrome for Testing profile under `target`. It leaves browser registration unchanged. To test a packaged copy, run `npm run test:extension -- path/to/extension`.
+
+Close any running Devidm window and tray instance before starting the desktop test. The test uses an isolated data directory under `target`, its own WebView2 profile, and a loopback file server. It exercises URL drops, the browser helper’s native message framing, the queue, grouping, pause, restart, resume, SHA-256 integrity, CLI control and removal. Set `DEVIDM_SCREENSHOTS=1` to retain screen captures. The WebView2 debugging port is available only in debug builds. Optional network and media tests remain ignored by default.
+
+To set up the extension, open Devidm → **Browser** → *Connect browsers* (writes per-user HKCU native-messaging keys). Then load `extension/` unpacked (Chromium) or as a temporary add-on (Firefox). The extension ID is fixed by the key in `manifest.json`: `jblbceieencnjmgcgmjgffhkckdfhdhb`.
+
+### Earlier verification from 2026-12-09
 | Feature | Verified how |
 |---|---|
 | Clipboard prompt (file links) | Unit tests for detection; real app: copied a link, clicked **Download now** with a real mouse click, 8 MB file downloaded, SHA-256 identical; **Add to queue** created a paused task; repeat copy showed no prompt |
@@ -156,24 +207,19 @@ Browser setup: open Devidm → **Browser** → *Connect browsers* (writes per-us
 Run the real-network tests with `DEVIDM_MEDIA_TEST_DIR=<scratch folder> cargo test -p devidm-engine --test media_real -- --ignored --test-threads=1`.
 `DEVIDM_DATA_DIR` moves the app's data folder (used for isolated tests). `DEVIDM_DEBUG_PORT` (debug builds only) opens the UI debug port.
 
-## Not done yet (honest list)
-- **Torrent/magnet:** not implemented. Plan: librqbit (Rust) as a separate job type.
-- **Media:** no signed-in downloads (cookies), no automatic detection of media on pages from the browser extension, and the quality picker is only in the Add dialog. DRM-protected streams are out of scope by design.
-- **Protocols:** HTTP/1.1 only for downloads (chosen for real parallel TCP connections). No HTTP/3, FTP/SFTP or mirror lists.
-- **Persistence:** JSON files, not SQLite. Fine for thousands of entries; SQLite plus history search and tags is the next step.
-- **Not built:** compact floating window, file/protocol associations, clipboard watcher, per-site folders and naming rules, auto-updater, AI features.
-- **Store releases:** extensions are not published to any store, and the installer is unsigned (no certificate available).
-- **Unverified UI paths:** the native window was checked after install, but the UI was mostly reviewed in a browser preview with sample data. Tray, notifications, taskbar progress and the scheduler compile and are wired up but were not exercised by hand. The linker reports "multiple non-default manifests" under MinGW; the app runs, but native dialogs should be checked, or build with the MSVC toolchain.
-- **Not cross-platform yet:** macOS/Linux builds need the Unix-socket IPC (stubbed in `ipc.rs`).
+## Current limits
+
+- The app targets Windows. Other operating systems need a local IPC implementation.
+- Direct file transfers support HTTP(S). Torrent, magnet, FTP/SFTP and mirrors are outside the current engine.
+- Media extraction uses the optional local tools. Authenticated media and DRM-protected streams are unsupported.
+- The extension is loaded from its folder. It has no store listing. Local packages have no Windows code signature.
+- The browser preview simulates file transfers. Native file opening, browser registration, system power actions and update installation need the desktop app.
 
 ## Identity and motion
 
-The logo, icons and installer art come from the identity package in `brand/` (`scripts/gen-brand.mjs` turns it into `app/ui/brand.js`; the Tauri and extension icons were regenerated from it). The logo is inline SVG in `currentColor`, so it follows the dark/light theme.
+The master symbol is [the folded download arrow and open D](brand/logos/symbol/symbol-dark.svg). The app, clipboard prompt, extension, Windows icons and installer share this artwork. The original outlined Devidm lettering remains in the startup screen and brand exports. The UI bundles Inter Variable for Latin text with system fallback fonts.
 
-- **Start-up animation:** the D slides in, the arrow drops into the tray, the wordmark wipes in (about 1.7 s). Click to skip; switch it off in Settings.
-- **Loaders:** the same arrow-into-tray motion is used in lookup/install buttons, the title bar (while downloads run) and the clipboard prompt.
-- **Reduced motion:** Settings › Animations (Follow Windows / Always animate / Reduce). Verified: with Windows "Animation effects" off, the app does not animate; loaders fall back to a soft fade.
-- Verified in the real window by frame capture (splash, title-bar busy state, empty state, settings, light theme). **Not verified:** the clipboard prompt's animated logo and the installer's new header/sidebar art (the 0.2.0 installer was built but not run).
+The startup animation lasts about 750 ms before fading out. Click to skip or change startup and animation settings under **Settings**. Reduced motion keeps a soft fade on busy indicators. See [the brand notes](brand/README.txt) for regeneration and licensing.
 
 ## Updates
 

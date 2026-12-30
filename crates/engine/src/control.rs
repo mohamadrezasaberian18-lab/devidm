@@ -4,7 +4,7 @@
 //! turns an operation name plus JSON arguments into manager calls and a JSON answer, so the
 //! behaviour is the same for every client and can be tested without a window.
 
-use crate::manager::{AddRequest, Manager, TaskStatus, TaskView};
+use crate::manager::{AddRequest, GroupTarget, Manager, TaskAction, TaskStatus, TaskView};
 use crate::media::MediaSpec;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +28,7 @@ pub fn summary(t: &TaskView) -> Value {
     };
     json!({
         "id": t.id,
+        "group": t.group,
         "name": t.name,
         "status": status_name(t.status),
         "percent": percent,
@@ -58,6 +59,28 @@ struct AddArgs {
     source: Option<String>,
 }
 
+impl AddArgs {
+    fn request(self) -> AddRequest {
+        AddRequest {
+            url: self.url,
+            dir: self.dir,
+            file_name: self.name,
+            expected_sha256: self.sha256,
+            connections: self.connections,
+            start_paused: self.paused,
+            media: self.media,
+            source: Some(self.source.unwrap_or_else(|| "cli".into())),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BatchArgs {
+    requests: Vec<AddArgs>,
+    group: Option<GroupTarget>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct HfArgs {
@@ -82,7 +105,14 @@ pub async fn handle(m: &Manager, op: &str, args: &Value) -> Result<Value, String
     match op {
         "list" => {
             let want = args.get("status").and_then(Value::as_str);
-            let rows: Vec<Value> = m.list().iter().filter(|t| want.is_none_or(|w| status_name(t.status) == w)).map(summary).collect();
+            let group = args.get("group_id").and_then(Value::as_u64);
+            let rows: Vec<Value> = m
+                .list()
+                .iter()
+                .filter(|t| want.is_none_or(|w| status_name(t.status) == w))
+                .filter(|t| group.is_none_or(|id| t.group.as_ref().is_some_and(|g| g.id == id)))
+                .map(summary)
+                .collect();
             Ok(json!({ "tasks": rows }))
         }
         "get" => {
@@ -95,40 +125,76 @@ pub async fn handle(m: &Manager, op: &str, args: &Value) -> Result<Value, String
             v["resumable"] = json!(d.task.resumable);
             Ok(v)
         }
-        "add" => {
-            let a: AddArgs = args_of(args)?;
-            if a.url.trim().is_empty() {
-                return Err("missing url".into());
+        "add" | "add_batch" => {
+            let input = if op == "add" {
+                let single: AddArgs = args_of(args)?;
+                if single.url.trim().is_empty() {
+                    return Err("missing url".into());
+                }
+                BatchArgs { requests: vec![single], group: None }
+            } else {
+                args_of(args)?
+            };
+            let count = input.requests.len();
+            let requests = input.requests.into_iter().map(AddArgs::request).collect();
+            let result = m.add_batch(requests, input.group).map_err(|e| e.to_string())?;
+            // Return one entry per input, preserving CLI order even when duplicates are interleaved.
+            let mut ids = result.ids.into_iter();
+            let mut skipped = result.skipped_indices.into_iter().zip(result.skipped).peekable();
+            let mut entries = Vec::with_capacity(count);
+            for index in 0..count {
+                if let Some((_, id)) = skipped.next_if(|(i, _)| *i == index) {
+                    entries.push(json!({ "id": id, "duplicate": true, "task": m.task(id).as_ref().map(summary) }));
+                } else {
+                    let mut entry = json!({ "id": ids.next(), "duplicate": false });
+                    if let Some(group) = &result.group {
+                        entry["group"] = json!(group);
+                    }
+                    entries.push(entry);
+                }
             }
-            if let Some(existing) = m.find_duplicate(&a.url) {
-                return Ok(json!({ "id": existing.id, "duplicate": true, "task": summary(&existing) }));
+            if op == "add" {
+                Ok(entries.remove(0))
+            } else {
+                Ok(Value::Array(entries))
             }
-            let id = m
-                .add(AddRequest {
-                    url: a.url,
-                    dir: a.dir,
-                    file_name: a.name,
-                    expected_sha256: a.sha256,
-                    connections: a.connections,
-                    start_paused: a.paused,
-                    media: a.media,
-                    source: Some(a.source.unwrap_or_else(|| "cli".into())),
-                    ..Default::default()
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(json!({ "id": id, "duplicate": false }))
         }
         "pause" | "resume" => {
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(group_id) = args.get("group_id") {
+                if all || args.get("id").is_some() {
+                    return Err("choose one group, one task or all downloads".into());
+                }
+                let group_id = group_id.as_u64().ok_or("invalid group ID")?;
+                let ids: Vec<_> = m
+                    .list()
+                    .into_iter()
+                    .filter(|t| t.group.as_ref().is_some_and(|g| g.id == group_id))
+                    .map(|t| t.id)
+                    .collect();
+                if ids.is_empty() {
+                    return Err(format!("no group with id {group_id}"));
+                }
+                m.manage_tasks(&ids, if op == "pause" { TaskAction::Pause } else { TaskAction::Resume });
+                return Ok(json!({ "group_id": group_id, "ids": ids }));
+            }
             if all {
-                if op == "pause" { m.pause_all() } else { m.resume_all() }
+                if op == "pause" {
+                    m.pause_all()
+                } else {
+                    m.resume_all()
+                }
                 return Ok(json!({ "all": true }));
             }
             let id = id_of(args)?;
             if m.detail(id).is_none() {
                 return Err(format!("no download with id {id}"));
             }
-            if op == "pause" { m.pause(id) } else { m.resume(id) }
+            if op == "pause" {
+                m.pause(id)
+            } else {
+                m.resume(id)
+            }
             Ok(json!({ "id": id }))
         }
         "remove" => {
@@ -192,19 +258,25 @@ pub async fn handle(m: &Manager, op: &str, args: &Value) -> Result<Value, String
                 spec.audio_only = Some(a.to_ascii_lowercase());
             } else if let Some(q) = quality {
                 let q = q.to_ascii_lowercase();
-                let hit = info.presets.iter().filter(|p| p.audio_only.is_none()).find(|p| p.label.to_ascii_lowercase().contains(&q));
+                let hit = info
+                    .presets
+                    .iter()
+                    .filter(|p| p.audio_only.is_none())
+                    .find(|p| p.label.to_ascii_lowercase().contains(&q));
                 match hit {
                     Some(p) => {
                         spec.format = p.format.clone();
                         spec.estimated_bytes = p.estimated_bytes;
                     }
                     None => {
-                        let labels: Vec<&str> = info.presets.iter().filter(|p| p.audio_only.is_none()).map(|p| p.label.as_str()).collect();
+                        let labels: Vec<&str> =
+                            info.presets.iter().filter(|p| p.audio_only.is_none()).map(|p| p.label.as_str()).collect();
                         return Err(format!("this video has no '{q}' quality. Available: {}", labels.join(", ")));
                     }
                 }
             }
-            spec.container = args.get("container").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
+            spec.container =
+                args.get("container").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
             spec.sponsorblock = args.get("sponsorblock").and_then(Value::as_bool).unwrap_or(false);
             if let Some(s) = args.get("subtitles").and_then(Value::as_array) {
                 spec.subtitles = s.iter().filter_map(Value::as_str).map(str::to_string).collect();

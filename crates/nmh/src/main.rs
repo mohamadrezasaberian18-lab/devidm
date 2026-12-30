@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const MAX_MSG: usize = 1024 * 1024;
 const APP_ID: &str = "app.devidm.desktop";
 /// Commands the extension may send. Everything else is rejected here, before the app.
-const ALLOWED: &[&str] = &["ping", "add", "show"];
+const ALLOWED: &[&str] = &["ping", "add", "show", "review"];
 
 fn read_msg(r: &mut impl Read) -> io::Result<Option<Value>> {
     let mut len = [0u8; 4];
@@ -38,6 +38,9 @@ fn write_msg(w: &mut impl Write, v: &Value) -> io::Result<()> {
 }
 
 fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DEVIDM_DATA_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(APP_ID))
 }
 
@@ -49,7 +52,7 @@ fn pipe_name() -> String {
 
 fn launch_app() {
     let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return };
-    for name in ["Devidm.exe", "devidm-app.exe"] {
+    for name in ["devidm-app.exe", "Devidm.exe"] {
         let p = dir.join(name);
         if p.exists() {
             let _ = std::process::Command::new(p).spawn();
@@ -117,7 +120,10 @@ fn main() {
             Ok(None) => return, // browser closed the port
             Err(_) => return,
         };
+        let cmd = msg.get("cmd").and_then(Value::as_str).unwrap_or_default();
         let reply = match &token {
+            _ if !ALLOWED.contains(&cmd) => json!({"ok": false, "error": "unknown command"}),
+            None if cmd == "ping" => json!({"ok": false, "error": "Devidm has not been started yet"}),
             Some(t) => forward(msg, t),
             None => {
                 // First run: the app creates the token on startup.
@@ -152,6 +158,12 @@ mod tests {
         let mut buf = ((MAX_MSG + 1) as u32).to_le_bytes().to_vec();
         buf.extend_from_slice(b"{}");
         assert!(read_msg(&mut buf.as_slice()).is_err());
+    }
+
+    #[test]
+    fn review_is_allowed_but_general_queue_control_is_private() {
+        assert!(ALLOWED.contains(&"review"));
+        assert!(!ALLOWED.contains(&"ctl"));
     }
 
     #[test]

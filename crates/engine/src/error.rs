@@ -18,6 +18,8 @@ pub enum EngineError {
     SizeMismatch { expected: u64, actual: u64 },
     #[error("SHA-256 mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
+    #[error("{0}")]
+    InvalidRequest(String),
     #[error("invalid address: {0}")]
     InvalidUrl(String),
     #[error("unsupported protocol: {0}")]
@@ -71,6 +73,7 @@ impl EngineError {
             EngineError::BadRange => "bad_range",
             EngineError::SizeMismatch { .. } => "size_mismatch",
             EngineError::ChecksumMismatch { .. } => "checksum",
+            EngineError::InvalidRequest(_) => "invalid_request",
             EngineError::InvalidUrl(_) => "invalid_url",
             EngineError::UnsupportedScheme(_) => "unsupported",
             EngineError::Stalled(_) => "stalled",

@@ -23,6 +23,8 @@ pub struct IpcRequest {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
     pub filename: Option<String>,
     #[serde(default)]
     pub referrer: Option<String>,
@@ -68,6 +70,18 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Browser link groups always go through the desktop review dialog. They can supply
+/// only absolute web addresses, never request headers, paths or queue operations.
+pub fn review_links(urls: &[String]) -> Result<String, &'static str> {
+    if urls.is_empty() || urls.iter().any(|u| {
+        u.chars().any(|c| c.is_whitespace() || c.is_control()) ||
+            !url::Url::parse(u).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+    }) {
+        return Err("Select one or more HTTP or HTTPS links.");
+    }
+    Ok(urls.join("\n"))
 }
 
 pub fn touch_contact() {
@@ -133,4 +147,19 @@ where
     Fut: std::future::Future<Output = IpcResponse> + Send + 'static,
 {
     // TODO(macOS/Linux): Unix domain socket in $XDG_RUNTIME_DIR with 0600 permissions.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::review_links;
+
+    #[test]
+    fn review_requires_one_web_address_per_entry() {
+        assert!(review_links(&[]).is_err());
+        assert!(review_links(&["file:///tmp/x".into()]).is_err());
+        assert!(review_links(&["https://example.test/1\nhttps://example.test/2".into()]).is_err());
+        let signed = "https://example.test/file?x=%2F&y=123+456=";
+        let entries = [signed.to_owned(), "http://example.test/doc".to_owned()];
+        assert_eq!(review_links(&entries).unwrap(), entries.join("\n"));
+    }
 }

@@ -1,0 +1,6 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "useLocalToolsDir": true
+  }
+}

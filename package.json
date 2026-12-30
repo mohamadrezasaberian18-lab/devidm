@@ -4,12 +4,20 @@
   "private": true,
   "description": "Devidm — internet download manager (Tauri v2 + Rust engine)",
   "scripts": {
+    "preview": "node scripts/preview.mjs",
+    "test:ui": "node --test scripts/test-ui.mjs",
+    "test:extension": "node scripts/test-extension.mjs",
+    "test:desktop": "node scripts/test-desktop.mjs",
     "tauri": "tauri",
-    "icon": "node scripts/make-icon.mjs && tauri icon app/src-tauri/icons/source.png -o app/src-tauri/icons",
+    "icon": "node scripts/make-icon.mjs",
+    "predev": "node scripts/build-nmh.mjs --debug",
     "dev": "tauri dev",
+    "build:local": "node scripts/build-nmh.mjs && tauri build --ci --config app/src-tauri/tauri.local.conf.json -- --locked",
     "build": "tauri build"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2"
+    "@resvg/resvg-js": "^2.6.2",
+    "@tauri-apps/cli": "^2",
+    "playwright": "^1.66.1"
   }
 }

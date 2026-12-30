@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "\
 CONTROL THE RUNNING APP (same queue and history as the window):
-  devidm list [--status queued|downloading|paused|completed|failed]
+  devidm list [--status queued|downloading|paused|completed|failed] [--group-id N]
   devidm status <ID>
-  devidm add <URL>... [-d DIR] [-n NAME] [--sha256 HEX] [-c N] [--paused]
+  devidm add <URL>... [-d DIR] [-n NAME] [--sha256 HEX] [-c N] [--paused] [--group NAME | --group-id N]
   devidm video <URL> [--inspect] [-q 1080p|4K|...] [--audio mp3|m4a|opus|flac] [--container mp4|mkv|webm]
                [--subs en] [--playlist] [--sponsorblock] [-d DIR] [--paused]
   devidm model <OWNER/NAME or huggingface.co link> [--list] [--preset Q4_K_M] [--file PATH]... [-d DIR]
                token for gated models: HF_TOKEN environment variable (preferred) or --token
-  devidm pause <ID> | --all        devidm resume <ID> | --all
+  devidm pause <ID> | --group-id N | --all
+  devidm resume <ID> | --group-id N | --all
   devidm remove <ID> [--delete-file]
   devidm wait <ID> [--timeout SECONDS]     waits; exit code 0 = completed, 1 = failed
   devidm stats | devidm settings
@@ -83,7 +84,9 @@ fn row(t: &Value) -> String {
     let pct = t.get("percent").and_then(Value::as_f64).map(|p| format!("{p:.0}%")).unwrap_or_else(|| "-".into());
     let size = t.get("total").and_then(Value::as_u64).map(|n| bytes(n as f64)).unwrap_or_else(|| "?".into());
     let speed = t.get("speed_bytes_per_sec").and_then(Value::as_u64).filter(|n| *n > 0).map(|n| format!("{}/s", bytes(n as f64))).unwrap_or_default();
-    format!("{:>5}  {:<11} {:>5} {:>10} {:>11}  {}", t["id"], s(t, "status"), pct, size, speed, s(t, "name"))
+    let group = t["group"]["id"].as_u64()
+        .map(|id| format!("  [{} · group {id}]", s(&t["group"], "name"))).unwrap_or_default();
+    format!("{:>5}  {:<11} {:>5} {:>10} {:>11}  {}{group}", t["id"], s(t, "status"), pct, size, speed, s(t, "name"))
 }
 
 fn print(v: &Value, json: bool, human: impl FnOnce(&Value)) {
@@ -103,12 +106,20 @@ pub fn run(argv: &[String]) -> Result<i32, String> {
     let cmd = argv[0].as_str();
     let o = Opts::parse(&argv[1..])?;
     let json = o.has("json");
+    let group_id = o.one("group-id").map(|v| v.parse::<u64>().map_err(|_| "give a numeric group ID")).transpose()?;
+    if group_id.is_some() && !matches!(cmd, "list" | "add" | "pause" | "resume") {
+        return Err("this command does not accept --group-id".into());
+    }
+    if o.one("group").is_some() && (cmd != "add" || group_id.is_some()) {
+        return Err("use --group NAME with add to create a group, or --group-id N to use an existing group".into());
+    }
     match cmd {
         "list" => {
             let mut args = json!({});
             if let Some(st) = o.one("status") {
                 args["status"] = json!(st);
             }
+            if let Some(id) = group_id { args["group_id"] = json!(id); }
             let v = call("list", args)?;
             print(&v, json, |v| {
                 let tasks = v["tasks"].as_array().cloned().unwrap_or_default();
@@ -138,17 +149,27 @@ pub fn run(argv: &[String]) -> Result<i32, String> {
             if o.pos.is_empty() {
                 return Err("give at least one URL".into());
             }
-            let mut out = vec![];
+            let mut requests = Vec::with_capacity(o.pos.len());
             for url in &o.pos {
                 let mut a = json!({ "url": url, "paused": o.has("paused"), "source": "cli" });
                 if let Some(d) = o.one("dir") { a["dir"] = json!(d); }
                 if let Some(n) = o.one("name") { a["name"] = json!(n); }
                 if let Some(h) = o.one("sha256") { a["sha256"] = json!(h); }
                 if let Some(c) = o.one("connections") { a["connections"] = json!(c.parse::<u64>().map_err(|_| "connections must be a number")?); }
-                out.push(call("add", a)?);
+                requests.push(a);
             }
-            print(&json!(out), json, |_| {
-                for r in &out {
+            let group = group_id.map(|id| json!({ "id": id })).or_else(|| o.one("group").map(|name| json!({ "name": name })));
+            let out = if requests.len() == 1 && group.is_none() {
+                json!([call("add", requests.remove(0))?])
+            } else {
+                call("add_batch", json!({ "requests": requests, "group": group }))?
+            };
+            print(&out, json, |entries| {
+                let Some(rows) = entries.as_array() else { return };
+                if let Some(g) = rows.iter().find_map(|r| r.get("group")) {
+                    println!("Group {} · {}", g["id"], s(g, "name"));
+                }
+                for r in rows {
                     let dup = r["duplicate"].as_bool() == Some(true);
                     println!("{} #{}", if dup { "already in the queue:" } else { "added" }, r["id"]);
                 }
@@ -205,7 +226,14 @@ pub fn run(argv: &[String]) -> Result<i32, String> {
             }
         }
         "pause" | "resume" => {
-            let a = if o.has("all") { json!({ "all": true }) } else { json!({ "id": need_id(&o)? }) };
+            let a = if let Some(id) = group_id {
+                if o.has("all") || !o.pos.is_empty() { return Err("choose one group, one task or all downloads".into()); }
+                json!({ "group_id": id })
+            } else if o.has("all") {
+                json!({ "all": true })
+            } else {
+                json!({ "id": need_id(&o)? })
+            };
             let v = call(cmd, a)?;
             print(&v, json, |_| println!("ok"));
         }
@@ -272,6 +300,16 @@ mod tests {
         assert!(o.has("json") && o.has("paused") && !o.has("all"));
         assert!(Opts::parse(&v(&["--dir"])).is_err(), "a value is required");
         assert!(Opts::parse(&v(&["-z", "1"])).is_err(), "unknown short option");
+    }
+
+    #[test]
+    fn group_targets_are_unambiguous() {
+        assert!(run(&v(&["add", "https://example.test/a", "--group", "X", "--group-id", "1"])).is_err());
+        assert!(run(&v(&["pause", "--all", "--group-id", "1"])).is_err());
+        assert!(run(&v(&["resume", "12", "--group-id", "1"])).is_err());
+        assert!(run(&v(&["list", "--group-id", "x"])).is_err());
+        let grouped = json!({"id": 8, "name":"pic.png", "group":{"id":3,"name":"Sources"}});
+        assert!(row(&grouped).ends_with("[Sources · group 3]"));
     }
 
     #[test]

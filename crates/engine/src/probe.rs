@@ -38,21 +38,18 @@ pub(crate) fn base_headers(extra: &[(String, String)]) -> HeaderMap {
     for (k, v) in extra {
         let lk = k.to_ascii_lowercase();
         // Never let callers override framing headers.
-        if matches!(lk.as_str(), "range" | "accept-encoding" | "host" | "content-length" | "connection") {
+        if matches!(lk.as_str(), "range" | "if-range" | "accept-encoding" | "host" | "content-length" | "connection") {
             continue;
         }
-        if let (Ok(name), Ok(val)) = (
-            header::HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
+        if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             h.insert(name, val);
         }
     }
     h
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme() && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase) && a.port_or_known_default() == b.port_or_known_default()
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
+    a.origin() == b.origin()
 }
 
 /// Request headers for downloading from `final_url`, which a redirect may have moved to another
@@ -73,33 +70,49 @@ pub(crate) fn headers_for_final(original: &Url, final_url: &str, extra: &[(Strin
 }
 
 pub async fn probe(client: &Client, url: &Url, extra: &[(String, String)]) -> Result<ProbeInfo> {
-    let resp = client
-        .get(url.clone())
-        .headers(base_headers(extra))
-        .header(header::RANGE, "bytes=0-0")
-        .send()
-        .await?;
-    let status = resp.status();
-    let final_url = resp.url().clone();
-    let h = resp.headers().clone();
-    let version = format!("{:?}", resp.version());
-    drop(resp); // never read the body of a probe
+    Ok(begin(client, url, extra, Some(1)).await?.0)
+}
 
-    let (total, accepts_ranges) = match status {
-        StatusCode::PARTIAL_CONTENT => {
-            let total = h
+/// Discover file metadata and keep the first response as data. A server ignoring Range
+/// has already started sending the whole file, and a small ranged file fits in one GET.
+pub(crate) async fn begin(
+    client: &Client,
+    url: &Url,
+    extra: &[(String, String)],
+    first_bytes: Option<u64>,
+) -> Result<(ProbeInfo, reqwest::Response)> {
+    let range = match first_bytes {
+        Some(n) => format!("bytes=0-{}", n.saturating_sub(1)),
+        None => "bytes=0-".to_owned(),
+    };
+    let mut resp = client.get(url.clone()).headers(base_headers(extra)).header(header::RANGE, range).send().await?;
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        || (resp.status() == StatusCode::PARTIAL_CONTENT
+            && resp
+                .headers()
                 .get(header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total);
-            (total, total.is_some())
+                .is_some_and(|s| s.ends_with("/*")))
+    {
+        // Empty files and unknown-size partial responses need a plain GET. Only use
+        // metadata from the successful response, never the length of an error page.
+        resp = client.get(url.clone()).headers(base_headers(extra)).send().await?;
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            return Err(EngineError::BadRange);
         }
-        s if s.is_success() => (content_length(&h), false),
-        StatusCode::RANGE_NOT_SATISFIABLE => {
-            // Typically a zero-length file. Confirm with a plain GET head-of-stream.
-            let r = client.get(url.clone()).headers(base_headers(extra)).send().await?;
-            let len = content_length(r.headers());
-            (len, false)
+    }
+    let final_url = resp.url().clone();
+    let h = resp.headers();
+    let version = format!("{:?}", resp.version());
+    let (total, accepts_ranges) = match resp.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let (start, _, total) = response_range(h)?;
+            if start != 0 {
+                return Err(EngineError::BadRange);
+            }
+            (Some(total), true)
         }
+        s if s.is_success() => (content_length(h), false),
         s => return Err(status_error(s.as_u16())),
     };
 
@@ -114,8 +127,16 @@ pub async fn probe(client: &Client, url: &Url, extra: &[(String, String)]) -> Re
     let filename = add_extension_from_mime(sanitize_filename(&filename), content_type.as_deref());
 
     let interesting = [
-        "content-type", "content-length", "content-range", "accept-ranges", "etag",
-        "last-modified", "server", "cache-control", "content-disposition", "alt-svc",
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "etag",
+        "last-modified",
+        "server",
+        "cache-control",
+        "content-disposition",
+        "alt-svc",
     ];
     let headers = h
         .iter()
@@ -123,7 +144,7 @@ pub async fn probe(client: &Client, url: &Url, extra: &[(String, String)]) -> Re
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
         .collect();
 
-    Ok(ProbeInfo {
+    let info = ProbeInfo {
         final_url: final_url.to_string(),
         total,
         accepts_ranges,
@@ -134,7 +155,28 @@ pub async fn probe(client: &Client, url: &Url, extra: &[(String, String)]) -> Re
         http_version: version,
         server: get(header::SERVER),
         headers,
-    })
+    };
+    Ok((info, resp))
+}
+
+/// Validate both offsets and length. A short *declared* range can be continued
+/// immediately, but a truncated body still needs the ordinary retry policy.
+pub(crate) fn response_range(headers: &HeaderMap) -> Result<(u64, u64, u64)> {
+    let raw = headers.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).ok_or(EngineError::BadRange)?;
+    let (unit, range) = raw.trim().split_once(' ').ok_or(EngineError::BadRange)?;
+    let (span, total) = range.split_once('/').ok_or(EngineError::BadRange)?;
+    let (start, end) = span.split_once('-').ok_or(EngineError::BadRange)?;
+    let parse = |s: &str| s.trim().parse::<u64>().map_err(|_| EngineError::BadRange);
+    let (start, end, total) = (parse(start)?, parse(end)?, parse(total)?);
+    if !unit.eq_ignore_ascii_case("bytes")
+        || start > end
+        || end >= total
+        || total == u64::MAX
+        || content_length(headers).is_some_and(|n| n != end - start + 1)
+    {
+        return Err(EngineError::BadRange);
+    }
+    Ok((start, end, total))
 }
 
 pub(crate) fn status_error(code: u16) -> EngineError {
@@ -191,7 +233,7 @@ pub fn filename_from_disposition(v: &str) -> Option<String> {
 }
 
 pub fn filename_from_url(url: &Url) -> Option<String> {
-    let seg = url.path_segments()?.filter(|s| !s.is_empty()).last()?;
+    let seg = url.path_segments()?.rfind(|s| !s.is_empty())?;
     let decoded = percent_decode_str(seg).decode_utf8_lossy().to_string();
     (!decoded.is_empty()).then_some(decoded)
 }
@@ -242,7 +284,13 @@ mod tests {
         let h = headers_for_final(&orig, "https://huggingface.co/other/path", &extra);
         assert!(has(&h, "authorization") && has(&h, "cookie") && has(&h, "referer"));
         // Different host, different port, or a downgrade to http: credentials dropped, the rest kept.
-        for moved in ["https://cdn.example.net/x", "https://huggingface.co:8443/x", "http://huggingface.co/x", "https://huggingface.co.evil.net/x", "not a url"] {
+        for moved in [
+            "https://cdn.example.net/x",
+            "https://huggingface.co:8443/x",
+            "http://huggingface.co/x",
+            "https://huggingface.co.evil.net/x",
+            "not a url",
+        ] {
             let h = headers_for_final(&orig, moved, &extra);
             assert!(!has(&h, "authorization") && !has(&h, "cookie") && !has(&h, "proxy-authorization"), "{moved}");
             assert!(has(&h, "referer"), "ordinary headers are kept: {moved}");
@@ -261,7 +309,8 @@ mod tests {
     fn disposition() {
         assert_eq!(filename_from_disposition("attachment; filename=\"a b.zip\"").as_deref(), Some("a b.zip"));
         assert_eq!(
-            filename_from_disposition("attachment; filename=\"fallback.zip\"; filename*=UTF-8''%E2%82%AC%20rates.zip").as_deref(),
+            filename_from_disposition("attachment; filename=\"fallback.zip\"; filename*=UTF-8''%E2%82%AC%20rates.zip")
+                .as_deref(),
             Some("€ rates.zip")
         );
         assert_eq!(filename_from_disposition("inline").as_deref(), None);

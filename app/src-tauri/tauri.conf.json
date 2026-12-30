@@ -17,8 +17,9 @@
         "minWidth": 860,
         "minHeight": 560,
         "decorations": false,
+        "dragDropEnabled": false,
         "transparent": false,
-        "backgroundColor": "#000000",
+        "backgroundColor": "#101215",
         "center": true
       }
     ],

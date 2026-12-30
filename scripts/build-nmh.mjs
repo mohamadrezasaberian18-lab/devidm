@@ -12,7 +12,7 @@ const ext = process.platform === "win32" ? ".exe" : "";
 mkdirSync("app/src-tauri/binaries", { recursive: true });
 // [cargo package, built binary name, installed name]
 for (const [pkg, built, name] of [["devidm-nmh", "devidm-nmh", "devidm-nmh"], ["devidm-cli", "devidm", "devidm-cli"]]) {
-  execSync(`cargo build -p ${pkg} ${profile === "release" ? "--release" : ""}`, { stdio: "inherit" });
+  execSync(`cargo build --locked -p ${pkg} ${profile === "release" ? "--release" : ""}`, { stdio: "inherit" });
   copyFileSync(join(target, profile, `${built}${ext}`), `app/src-tauri/binaries/${name}-${triple}${ext}`);
   console.log(`${name} (${profile}) -> app/src-tauri/binaries/${name}-${triple}${ext}`);
 }

@@ -2,19 +2,29 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <title>Devidm</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <header>
-    <svg class="mark" viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="7"/><path d="M12 5.5v8.2M8 10l4 4 4-4M7.7 18h8.6"/></svg>
-    <div><b>Devidm</b><span id="status">Checking…</span></div>
+    <img class="mark" src="icons/48.png" width="36" height="36" alt="" />
+    <div><b>Devidm</b><span id="status" role="status">Checking…</span></div>
+    <button id="open" class="ghost">Open app</button>
   </header>
+  <label class="field links">
+    <span>Download links</span>
+    <textarea id="links" rows="3" spellcheck="false" placeholder="Paste or drop links here"></textarea>
+  </label>
+  <button class="primary" id="review" disabled>Review in Devidm</button>
+  <p class="hint" id="hint" role="status"></p>
+  <button id="retry" class="ghost" hidden>Reconnect</button>
   <label class="row"><span>Capture browser downloads</span><input type="checkbox" class="switch" id="intercept" /></label>
-  <label class="field"><span>Only files larger than (KB, 0 = all)</span><input type="number" min="0" id="minSize" /></label>
-  <label class="field"><span>Only these types (blank = all)</span><input type="text" id="types" placeholder="zip, iso, mp4, exe" /></label>
-  <label class="field"><span>Never capture on these sites</span><textarea id="excluded" rows="3" placeholder="one site per line, e.g. drive.google.com"></textarea></label>
-  <div class="buttons"><button id="open">Open Devidm</button><button id="retry" class="ghost">Reconnect</button></div>
-  <p class="hint" id="hint"></p>
+  <details>
+    <summary>Capture filters</summary>
+    <label class="field"><span>Minimum file size (KB, 0 for all)</span><input type="number" min="0" id="minSize" /></label>
+    <label class="field"><span>Only these types (blank for all)</span><input type="text" id="types" placeholder="zip, iso, mp4, exe" /></label>
+    <label class="field"><span>Excluded sites</span><textarea id="excluded" rows="2" placeholder="One per line, e.g. drive.google.com"></textarea></label>
+  </details>
   <script src="popup.js"></script>
 </body>
 </html>
